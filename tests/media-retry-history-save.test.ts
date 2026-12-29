@@ -81,8 +81,13 @@ for (const kind of ['image', 'video'] as const) for (const complete of [true, fa
     assert.equal((await put(original, old)).status, 409);
     const latest = await read();
     assert.partialDeepStrictEqual(latest.nodes[0].data, warning);
+    // An older client's lookup can also leave the settled status, errors and
+    // complete take history unchanged while clearing the warning.
+    assert.equal((await put(latest, cleared)).status, 200);
+    assert.partialDeepStrictEqual(await f.selection(), warning);
+    assert.deepEqual(f.keys(), keys);
     // A late save may have the same settled status but lack the appended take.
-    assert.equal((await put(latest, { ...cleared, takeHistory: before.takeHistory })).status, 200);
+    assert.equal((await put(await read(), { ...cleared, takeHistory: before.takeHistory })).status, 200);
     const saved = await f.selection();
     assert.partialDeepStrictEqual(saved, warning);
     assert.equal(saved.status, before.status);

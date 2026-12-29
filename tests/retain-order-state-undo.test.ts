@@ -64,3 +64,24 @@ test('retainOrderState preserves intentional empty takeHistory clears', () => {
   const next = retainOrderState(cleared, previous, true);
   assert.deepEqual(next.data.takeHistory, []);
 });
+
+for (const type of ['image', 'video'] as const) {
+  test(`retainOrderState keeps the upstream warning when an older ${type} lookup leaves the settled save unchanged`, () => {
+    const t1 = take('t1');
+    const warning = { stale: true, staleReason: 'upstream changed', staleSince: '2026-01-01T00:00:00.000Z' };
+    const previous = {
+      label: 'Media', nodeType: type, status: 'completed' as const, lastJobId: 'job-1',
+      prompt: 'changed', seed: 7, activeTakeIndex: 0, outputAssets: t1.outputAssets, takeHistory: [t1], ...warning,
+    };
+    const lookup: CanvasNode = {
+      id: 'n1', type, position: { x: 0, y: 0 },
+      data: { ...previous, stale: false, staleReason: undefined, staleSince: undefined },
+    };
+    assert.partialDeepStrictEqual(retainOrderState(lookup, previous, true).data, warning);
+    // A legacy Undo reverts the prompt with the warning and still clears it.
+    const undo: CanvasNode = { ...lookup, data: { ...lookup.data, prompt: 'original' } };
+    assert.equal(retainOrderState(undo, previous, true).data.stale, false);
+    // Current clients mark history restores explicitly.
+    assert.equal(retainOrderState(lookup, previous, true, true).data.stale, false);
+  });
+}

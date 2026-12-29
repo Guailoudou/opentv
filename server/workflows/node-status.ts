@@ -29,9 +29,12 @@ export function retainOrderState(incoming: CanvasNode, previous: CanvasNodeData,
     : undefined;
   // A lookup in an older renderer can write running, error or completed for the same selection.
   if (settledMedia && sameMediaSelection(previous, data)) {
-    // Legacy Undo restores the settled order fields. Only protect a cleared
-    // warning when the save carries a lookup update or predates its delivery.
-    const lookup = data.status !== status || data.errorMessage !== errorMessage || data.errorCode !== errorCode || restored;
+    // Legacy Undo restores the settled order fields along with the prompt or
+    // seed it reverts. Protect a cleared warning when the save carries a
+    // lookup update, predates its delivery, or leaves the generation inputs
+    // untouched, so an older client's unchanged lookup cannot drop it.
+    const lookup = data.status !== status || data.errorMessage !== errorMessage || data.errorCode !== errorCode || restored ||
+      (data.prompt === previous.prompt && data.seed === previous.seed);
     return { ...incoming, data: { ...data, status, errorMessage, errorCode, batchWarning, videoOrderCheck,
       ...(previous.stale && !data.stale && !historyRestore && lookup && {
         stale: true, staleReason: previous.staleReason, staleSince: previous.staleSince,
