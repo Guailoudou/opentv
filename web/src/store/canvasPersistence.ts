@@ -1,14 +1,89 @@
 import type { StoreApi } from 'zustand';
+import { STALE_TRIGGER_KEYS } from '@shared/canvas-graph';
 import type { CanvasDocument } from '@shared/types';
 import { api } from '../api/client';
 import type { AppState } from './useAppStore';
-import { captureDraft, draftMatches, draftScope, draftWriter, recoverDraft, type DraftKey } from './canvasDrafts';
+import { captureDraft, draftMatches, draftScope, draftWriter, recoverDraft, type CanvasDraft, type DraftKey } from './canvasDrafts';
+import { sameJson } from './sameJson';
 import { canvasBase, canvasUpdate, originals, rememberCanvasBase } from './canvasBase';
 import type { UnconfirmedWrite } from './writeCanvas';
 import { replayHistory } from './reconcileCanvas';
 
 declare const __OPENTV_MOUNTED__: boolean;
 const mounted = typeof __OPENTV_MOUNTED__ !== 'undefined' && __OPENTV_MOUNTED__;
+
+// Fields that feed a node's generation or identify its settled result.
+// Position, label and batch count are deliberately absent: moving, renaming
+// or re-batching a node does not change what its selected take was made from.
+const RELEVANT_KEYS = [
+  ...STALE_TRIGGER_KEYS,
+  'imageBackground', 'imageScenarioId', 'fps', 'width', 'height', 'storyIdea',
+  'keepClipAudio', 'burnSubtitles', 'editorTimeline', 'stage3d', 'speakerName',
+  'adaptProduction', 'adaptDirection', 'adaptImageInput',
+  'status', 'errorMessage', 'errorCode', 'lastJobId', 'activeTakeIndex',
+] as const;
+
+/**
+ * Whether an interrupted Undo/Redo draft keeps its history-restore intent
+ * after reconciliation against a newer remote revision. The intent is a
+ * canvas-wide flag on the save, so it may only ride along when every node
+ * whose warning the recovered draft clears still has the same warning and
+ * the same relevant inputs (its own and its ancestors') remotely as in the
+ * draft's base. A title change, a moved node or an unrelated added node
+ * passes; a warning another editor introduced, or an upstream edit behind
+ * it, fails and the server keeps that warning.
+ */
+export function reconciledHistoryRestore(
+  draft: CanvasDraft, remote: CanvasDocument, merged: CanvasDocument,
+): boolean {
+  const base = draft.base;
+  if (!base || !draft.historyRestore) return false;
+  if (!sameJson(base.consistencyLock, remote.consistencyLock)) return false;
+  const baseById = new Map(base.nodes.map(node => [node.id, node]));
+  const remoteById = new Map(remote.nodes.map(node => [node.id, node]));
+  const draftById = new Map(draft.canvas.nodes.map(node => [node.id, node]));
+  const clearing = merged.nodes.filter(node => remoteById.get(node.id)?.data.stale && !node.data.stale);
+  if (!clearing.length) return false;
+  const sourcesByTarget = new Map<string, Set<string>>();
+  for (const edge of [...base.edges, ...remote.edges]) {
+    const sources = sourcesByTarget.get(edge.target) ?? new Set<string>();
+    sources.add(edge.source);
+    sourcesByTarget.set(edge.target, sources);
+  }
+  const edgeTuples = (edges: CanvasDocument['edges'], targets: Set<string>) => edges
+    .filter(edge => targets.has(edge.target))
+    .map(edge => [edge.source, edge.target, edge.sourceHandle ?? '', edge.targetHandle ?? ''].join('\0'))
+    .sort();
+  for (const node of clearing) {
+    const baseNode = baseById.get(node.id);
+    const remoteNode = remoteById.get(node.id)!;
+    const draftNode = draftById.get(node.id);
+    if (!baseNode?.data.stale || !draftNode || draftNode.data.stale) return false;
+    if (baseNode.data.staleReason !== remoteNode.data.staleReason ||
+        baseNode.data.staleSince !== remoteNode.data.staleSince) return false;
+    const ids = new Set([node.id]);
+    const queue = [node.id];
+    while (queue.length) {
+      for (const source of sourcesByTarget.get(queue.pop()!) ?? []) {
+        if (!ids.has(source)) {
+          ids.add(source);
+          queue.push(source);
+        }
+      }
+    }
+    if (!sameJson(edgeTuples(base.edges, ids), edgeTuples(remote.edges, ids))) return false;
+    for (const id of ids) {
+      const before = baseById.get(id);
+      const latest = remoteById.get(id);
+      if (!before || !latest || before.type !== latest.type) return false;
+      if (RELEVANT_KEYS.some(key => !sameJson(before.data[key], latest.data[key]))) return false;
+      const selected = (data: CanvasDocument['nodes'][number]['data']) =>
+        data.takeHistory?.at(data.activeTakeIndex ?? -1)?.id;
+      if (selected(before.data) !== selected(latest.data)) return false;
+    }
+  }
+  return true;
+}
 
 interface Context {
   get: StoreApi<AppState>['getState'];
@@ -102,11 +177,14 @@ export function canvasPersistence({
         canUndo: past.length > 0, canRedo: future.length > 0,
         groupSelection: false, selectedNodeIds: [], selectedNodeId: null, selectedEdgeIds: [],
       });
-      // Only an unreconciled draft (same revision) keeps its Undo/Redo
-      // intent; a reconciled merge must not clear warnings other editors
-      // raised in the meantime.
+      // An unreconciled draft (same revision) keeps its Undo/Redo intent.
+      // A reconciled merge keeps it only when the cleared warnings and
+      // their relevant inputs are unchanged remotely, so unrelated remote
+      // edits do not resurrect a false warning while warnings other
+      // editors raised in the meantime survive.
       void get().saveCanvas(expected.projectId, expected.id, false,
-        draft.historyRestore && draft.canvas.revision === expected.revision);
+        draft.historyRestore && (draft.canvas.revision === expected.revision ||
+          reconciledHistoryRestore(draft, expected, canvas)));
       return true;
     },
 

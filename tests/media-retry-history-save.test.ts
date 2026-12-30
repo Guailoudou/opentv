@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { CanvasDocument, CanvasNodeData } from '../shared/types.ts';
+import type { CanvasDocument, CanvasNodeData, ModelDescriptor } from '../shared/types.ts';
+import { captureRunInputs, fingerprint, takeFingerprints } from '../server/workflows/run-review.ts';
 import { ProjectStore } from '../server/projects/store.ts';
 import { WorkflowExecutor } from '../server/workflows/executor.ts';
 import { createWorkflowProviderAdapter } from '../server/providers/store.ts';
@@ -448,3 +449,294 @@ for (const slot of [1, 4]) for (const complete of [true, false]) {
     assert.deepEqual(f.keys(), keys);
   });
 }
+
+// A legacy client sends the same canvas PUT, but its saveCanvas takes only
+// three arguments, so it never marks a history restore.
+async function legacyClient(t: Parameters<typeof loadCanvasStore>[0],
+  f: Awaited<ReturnType<typeof setup>>, original: CanvasDocument) {
+  const [projectId, canvasId] = f.args;
+  const url = f.url.split('/nodes/')[0];
+  const { useAppStore, canvasSaves, api, server } = await loadCanvasStore(t);
+  const save = api.saveCanvas;
+  api.saveCanvas = (id: string, canvas: CanvasDocument, clientSaveId: string) => save(id, canvas, clientSaveId);
+  const headers = { 'content-type': 'application/json' };
+  const send = globalThis.fetch;
+  const saves: unknown[] = [];
+  t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+    if (input !== url) return send(input, init);
+    const result = await f.app.request(url, init);
+    assert.equal(result.status, 200);
+    saves.push(JSON.parse(String(init?.body)).historyRestore);
+    return result;
+  });
+  const key = projectId + ':' + canvasId;
+  useAppStore.setState({
+    activeProjectId: projectId, activeCanvasId: canvasId, canvases: { [key]: original },
+    pushToast: () => {},
+    runWorkflow: async (scope: { nodeIds: string[] }) => {
+      const result = await f.app.request(url + '/run?wait=1', { method: 'POST', headers, body: JSON.stringify(scope) });
+      assert.equal(result.status, 200, await result.text());
+    },
+  });
+  return { state: useAppStore.getState(), useAppStore, canvasSaves, server, saves, key, url };
+}
+
+for (const kind of ['image', 'video'] as const) {
+  test(kind + ' legacy Undo after reverting an upstream text edit clears the downstream warning', async t => {
+    const f = await setup(t, kind, 1);
+    const [projectId, canvasId, nodeId] = f.args;
+    const read = () => f.store.getCanvas(projectId, canvasId);
+    const { nodes } = await read();
+    nodes.push({ id: 'text', type: 'text', position: { x: 0, y: 0 },
+      data: { nodeType: 'text', label: 'Source', status: 'idle', prompt: 'upstream' } });
+    await f.store.updateCanvas(projectId, canvasId, { nodes, edges: [{ id: 'link', source: 'text', target: nodeId }] });
+    assert.equal((await f.submit()).status, 200);
+    const original = await read();
+    assert.equal(f.keys().length, 1);
+    const { state, useAppStore, canvasSaves, key } = await legacyClient(t, f, original);
+    // Edit the upstream prompt, then revert it without a history entry:
+    // only the downstream warning is left, and Undo restores the snapshot
+    // from before the upstream edit.
+    state.updateNode('text', { prompt: 'changed' }, true, true);
+    assert.ok(await canvasSaves.flushAll());
+    assert.equal((await read()).nodes[0].data.stale, true);
+    state.updateNode('text', { prompt: 'upstream' }, true, false);
+    assert.ok(await canvasSaves.flushAll());
+    assert.equal((await read()).nodes[1].data.prompt, 'upstream');
+    assert.equal((await read()).nodes[0].data.stale, true);
+    state.undo();
+    assert.ok(await canvasSaves.flushAll());
+    const restored = await read();
+    assert.equal(restored.nodes[0].data.stale, false);
+    useAppStore.setState({ canvases: { [key]: restored } });
+    await state.runStaleNodes();
+    assert.deepEqual(
+      { requests: f.keys().length, takes: (await read()).nodes[0].data.takeHistory?.length },
+      { requests: 1, takes: 1 });
+    // A genuine upstream change still keeps its warning on an unchanged lookup.
+    const genuine = await read();
+    genuine.nodes[1].data.prompt = 'changed again';
+    Object.assign(genuine.nodes[0].data,
+      { stale: true, staleReason: 'Upstream "Source" updated', staleSince: '2026-01-01T00:00:00.000Z' });
+    await f.store.updateCanvas(projectId, canvasId, { nodes: genuine.nodes });
+    const edited = await read();
+    const lookup = structuredClone(edited.nodes);
+    Object.assign(lookup[0].data, { stale: false, staleReason: undefined, staleSince: undefined });
+    const saved = await f.app.request(f.url.split('/nodes/')[0], { method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ expectedRevision: edited.revision, nodes: lookup, edges: edited.edges }) });
+    assert.equal(saved.status, 200, await saved.text());
+    assert.equal((await read()).nodes[0].data.stale, true);
+    assert.equal(f.keys().length, 1);
+  });
+
+  for (const variant of ['rename', 'batch', 'reorder', 'frameReview'] as const) {
+    test(kind + ' legacy warning-only Undo after a ' + variant + ' change spends no extra request', async t => {
+      const f = await setup(t, kind, 1);
+      const [projectId, canvasId, nodeId] = f.args;
+      const read = () => f.store.getCanvas(projectId, canvasId);
+      assert.equal((await f.submit()).status, 200);
+      let original = await read();
+      assert.equal(f.keys().length, 1);
+      if (variant === 'reorder') {
+        // The same fields serialized in a different order are not an edit.
+        const reordered = structuredClone(original.nodes);
+        reordered[0].data = Object.fromEntries(Object.entries(reordered[0].data).reverse()) as CanvasNodeData;
+        await f.store.updateCanvas(projectId, canvasId, { nodes: reordered });
+        original = await read();
+      }
+      const { state, useAppStore, canvasSaves, key } = await legacyClient(t, f, original);
+      if (variant === 'rename') state.updateNode(nodeId, { label: 'Renamed' });
+      else if (variant === 'batch') state.updateNode(nodeId, { batchCount: 2 });
+      else if (variant === 'frameReview') {
+        state.updateNode(nodeId, { adaptFrameReview: { key: 'k', frameId: 'f', status: 'clear' } });
+      }
+      assert.ok(await canvasSaves.flushAll());
+      // Optimize, revert without a history entry, then legacy Undo.
+      state.updateNode(nodeId, { prompt: 'changed' }, true, true);
+      assert.ok(await canvasSaves.flushAll());
+      state.updateNode(nodeId, { prompt: 'original' }, true, false);
+      assert.ok(await canvasSaves.flushAll());
+      assert.equal((await read()).nodes[0].data.stale, true);
+      state.undo();
+      assert.ok(await canvasSaves.flushAll());
+      const restored = await read();
+      assert.equal(restored.nodes[0].data.stale, false);
+      if (variant === 'rename') assert.equal(restored.nodes[0].data.label, 'Renamed');
+      if (variant === 'batch') assert.equal(restored.nodes[0].data.batchCount, 2);
+      useAppStore.setState({ canvases: { [key]: restored } });
+      await state.runStaleNodes();
+      assert.deepEqual(
+        { requests: f.keys().length, takes: (await read()).nodes[0].data.takeHistory?.length },
+        { requests: 1, takes: 1 });
+    });
+  }
+
+  for (const remoteEdit of ['title', 'move', 'add', 'genuine'] as const) {
+    test(kind + ' interrupted Undo draft recovered after a remote ' + remoteEdit + ' edit keeps one take', async t => {
+      const f = await setup(t, kind, 1);
+      const [projectId, canvasId, nodeId] = f.args;
+      const url = f.url.split('/nodes/')[0];
+      const read = () => f.store.getCanvas(projectId, canvasId);
+      assert.equal((await f.submit()).status, 200);
+      const original = await read();
+      assert.equal(f.keys().length, 1);
+      const { useAppStore, canvasSaves, server } = await loadCanvasStore(t);
+      const { decodeDraft } = await server.ssrLoadModule('/src/store/canvasDrafts.ts');
+      const drafts: Array<{ key: string[]; payload: string }> = [];
+      (globalThis.window as unknown as Record<string, unknown>).__OPENTV_DESKTOP__ = {
+        canvasDrafts: async ({ action, key, payload }: { action: string; key: string[]; payload?: string }) => {
+          if (action === 'put' && payload) drafts.push({ key, payload });
+          return {};
+        },
+      };
+      const headers = { 'content-type': 'application/json' };
+      const send = globalThis.fetch;
+      const saves: unknown[] = [];
+      let failSaves = false;
+      t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+        if (input !== url) return send(input, init);
+        if (failSaves) return new Response('interrupted', { status: 500 });
+        const result = await f.app.request(url, init);
+        assert.equal(result.status, 200);
+        saves.push(JSON.parse(String(init?.body)).historyRestore);
+        return result;
+      });
+      const key = projectId + ':' + canvasId;
+      useAppStore.setState({
+        activeProjectId: projectId, activeCanvasId: canvasId, canvases: { [key]: original },
+        accountStatus: { signedIn: false }, projects: [f.project], pushToast: () => {},
+        runWorkflow: async (scope: { nodeIds: string[] }) => {
+          const result = await f.app.request(url + '/run?wait=1', { method: 'POST', headers, body: JSON.stringify(scope) });
+          assert.equal(result.status, 200, await result.text());
+        },
+      });
+      const state = useAppStore.getState();
+      state.updateNode(nodeId, { prompt: 'changed' }, true, true);
+      assert.ok(await canvasSaves.flushAll());
+      state.updateNode(nodeId, { prompt: 'original' }, true, false);
+      assert.ok(await canvasSaves.flushAll());
+      assert.equal((await read()).nodes[0].data.stale, true);
+      // Interrupt the Undo save; the desktop draft is all that survives.
+      failSaves = true;
+      drafts.length = 0;
+      state.undo();
+      await t.waitFor(() => assert.ok(drafts.some(draft => draft.payload.includes('"historyRestore":true'))),
+        { timeout: 5000 });
+      const captured = drafts.filter(draft => draft.payload.includes('"historyRestore":true')).at(-1)!;
+      const draft = decodeDraft(captured.key, captured.payload);
+      assert.equal(draft.historyRestore, true);
+      await canvasSaves.canLeave(() => true);
+      failSaves = false;
+      // Another session edits the canvas before the draft is restored.
+      const remote = await read();
+      if (remoteEdit === 'title') await f.store.updateCanvas(projectId, canvasId, { name: 'Renamed canvas' });
+      else if (remoteEdit === 'move') {
+        remote.nodes[0].position = { x: 400, y: 300 };
+        await f.store.updateCanvas(projectId, canvasId, { nodes: remote.nodes });
+      } else if (remoteEdit === 'add') {
+        remote.nodes.push({ id: 'unrelated', type: 'text', position: { x: 0, y: 400 },
+          data: { nodeType: 'text', label: 'Notes', status: 'idle', prompt: 'unrelated' } });
+        await f.store.updateCanvas(projectId, canvasId, { nodes: remote.nodes });
+      } else {
+        // A genuine warning from the other editor must survive recovery.
+        remote.nodes[0].data.prompt = 'remote changed';
+        Object.assign(remote.nodes[0].data,
+          { stale: true, staleReason: 'Parameters changed', staleSince: '2026-01-02T00:00:00.000Z' });
+        await f.store.updateCanvas(projectId, canvasId, { nodes: remote.nodes });
+      }
+      const expected = await read();
+      assert.notEqual(expected.revision, draft.canvas.revision);
+      saves.length = 0;
+      useAppStore.setState({ canvases: { [key]: expected } });
+      assert.ok(state.restoreCanvasDraft(captured.key, draft, expected));
+      assert.ok(await canvasSaves.flushAll());
+      const restored = await read();
+      if (remoteEdit === 'genuine') {
+        assert.deepEqual(saves, [undefined]);
+        assert.equal(restored.nodes[0].data.prompt, 'remote changed');
+        assert.equal(restored.nodes[0].data.stale, true);
+      } else {
+        assert.deepEqual(saves, [true]);
+        assert.equal(restored.nodes[0].data.stale, false);
+        if (remoteEdit === 'title') assert.equal(restored.name, 'Renamed canvas');
+        if (remoteEdit === 'move') assert.deepEqual(restored.nodes[0].position, { x: 400, y: 300 });
+        if (remoteEdit === 'add') assert.ok(restored.nodes.some(node => node.id === 'unrelated'));
+        useAppStore.setState({ canvases: { [key]: restored } });
+        await state.runStaleNodes();
+      }
+      assert.deepEqual(
+        { requests: f.keys().length, takes: (await read()).nodes[0].data.takeHistory?.length },
+        { requests: 1, takes: 1 });
+    });
+  }
+
+  test(kind + ' unchanged lookup cannot clear the warning after an explicit spec change', async t => {
+    const f = await setup(t, kind, 1);
+    const [projectId, canvasId] = f.args;
+    const read = () => f.store.getCanvas(projectId, canvasId);
+    const { nodes } = await read();
+    if (kind === 'image') nodes[0].data.resolution = '1K';
+    else Object.assign(nodes[0].data, { resolution: '720p', durationSec: 5 });
+    await f.store.updateCanvas(projectId, canvasId, { nodes });
+    assert.equal((await f.submit()).status, 200);
+    const warning = { stale: true, staleReason: 'Parameters changed', staleSince: '2026-01-01T00:00:00.000Z' };
+    const phases: Array<Partial<CanvasNodeData>> = kind === 'image'
+      ? [{ resolution: '2K' }]
+      : [{ resolution: '1080p' }, { resolution: '720p', durationSec: 10 }];
+    for (const patch of phases) {
+      const edited = structuredClone((await read()).nodes);
+      Object.assign(edited[0].data, patch, warning);
+      await f.store.updateCanvas(projectId, canvasId, { nodes: edited });
+      const current = await read();
+      const lookup = structuredClone(current.nodes);
+      Object.assign(lookup[0].data, { stale: false, staleReason: undefined, staleSince: undefined });
+      const saved = await f.app.request(f.url.split('/nodes/')[0], { method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ expectedRevision: current.revision, nodes: lookup, edges: current.edges }) });
+      assert.equal(saved.status, 200, await saved.text());
+      assert.partialDeepStrictEqual((await read()).nodes[0].data, warning);
+    }
+    assert.equal(f.keys().length, 1);
+  });
+}
+
+test('video warning proof resolves a compatible model with an unset mode', async t => {
+  const f = await setup(t, 'video', 1);
+  const [projectId, canvasId] = f.args;
+  const read = () => f.store.getCanvas(projectId, canvasId);
+  assert.equal((await f.submit()).status, 200);
+  const generated = await read();
+  const asset = generated.nodes[0].data.outputAssets![0];
+  const descriptor: ModelDescriptor = {
+    id: 'studio/edit-v1', name: 'Studio Edit', displayName: 'Studio Edit',
+    providerId: 'edit-studio', providerKind: 'openai-compatible', modality: 'video',
+    categories: [], costTier: 'standard', supportedModes: ['video-to-video'],
+    compatible: { source: 'catalog', protocol: 'openai-videos', declared: {} },
+    capabilities: { maxInputVideos: 1 },
+  };
+  // The take was captured with the resolved model, so its fingerprint
+  // covers the connected source video even though the node mode is unset.
+  const node = structuredClone(generated.nodes[0]);
+  Object.assign(node.data, { model: descriptor.id, providerId: descriptor.providerId, inputAssets: [asset] });
+  delete node.data.mode;
+  const project = await f.store.getProject(projectId);
+  const canvas = { ...generated, nodes: [node] };
+  const snapshot = await captureRunInputs(f.store, project, canvas, node, undefined, undefined, descriptor);
+  assert.equal(snapshot.files.length, 1);
+  const take = node.data.takeHistory![0];
+  take.inputFingerprint = (await takeFingerprints(
+    f.store, projectId, fingerprint(snapshot), take.outputAssets!, undefined)).inputFingerprint;
+  Object.assign(node.data,
+    { stale: true, staleReason: 'Parameters changed', staleSince: '2026-01-01T00:00:00.000Z' });
+  await f.store.updateCanvas(projectId, canvasId, { nodes: [node] });
+  const edited = await read();
+  const lookup = structuredClone(edited.nodes);
+  Object.assign(lookup[0].data, { stale: false, staleReason: undefined, staleSince: undefined });
+  const executor = f.reopen();
+  const providers = (executor as unknown as { providers: Record<string, unknown> }).providers;
+  providers.listModels = async () => [descriptor];
+  const merged = await executor.mergeClientCanvasNodes(edited, lookup, false, edited.edges);
+  assert.equal(merged[0].data.stale, false);
+  assert.equal(f.keys().length, 1);
+});

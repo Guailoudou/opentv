@@ -20,7 +20,7 @@ import { localizeTemplateInputs } from './template-inputs.ts';
 import { isOpenDesignVideoTake } from '../../shared/video-take.ts';
 import { BRAND } from '../../shared/brand.ts';
 import { resolveInputAsset, unresolvedInputReason, type ProjectAccess } from '../projects/source-access.ts';
-import { captureRunInputs, fingerprint as reviewFingerprint, prepareTakeHistory, proveFalseWarnings } from './run-review.ts';
+import { captureRunInputs, fingerprint as reviewFingerprint, modelResolver, prepareTakeHistory, proveFalseWarnings, submittedGenerationFingerprint } from './run-review.ts';
 import type { RunChoice } from '../../shared/run-review.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -569,7 +569,7 @@ export class WorkflowExecutor {
   }
 
   async mergeClientCanvasNodes(existing: CanvasDocument, incomingNodes: CanvasNode[], historyRestore = false, incomingEdges?: CanvasEdge[]): Promise<CanvasNode[]> {
-    const existingById = new Map(existing.nodes.map((n) => [n.id, n])); const context: CanvasSaveContext = { previousNodes: existing.nodes, incomingNodes, previousEdges: existing.edges, incomingEdges, falseWarningProofs: await proveFalseWarnings(this.store, existing, incomingNodes, historyRestore, incomingEdges, existingById) };
+    const existingById = new Map(existing.nodes.map((n) => [n.id, n])); const context: CanvasSaveContext = { previousNodes: existing.nodes, incomingNodes, previousEdges: existing.edges, incomingEdges, falseWarningProofs: await proveFalseWarnings(this.store, existing, incomingNodes, historyRestore, incomingEdges, existingById, modelResolver(this.providers)) };
     return incomingNodes.map((incoming) => {
       const prev = existingById.get(incoming.id);
       if (!prev) return incoming;
@@ -2991,7 +2991,7 @@ export class WorkflowExecutor {
           : {}),
       };
       const appendTake = await prepareTakeHistory(this.store, project.id, take, videoOrder ? latestNode : currentNode,
-        pending ? pending.inputFingerprint : reviewInputs ? reviewFingerprint(reviewInputs, submittedVideoSpec) : undefined, options.canAccessProject);
+        pending ? pending.inputFingerprint : reviewInputs ? reviewFingerprint(reviewInputs, submittedVideoSpec) : undefined, options.canAccessProject, submittedGenerationFingerprint(reviewInputs, pending?.inputFingerprint, submittedVideoSpec));
       if (!pending && !latestNode.data.model && !options.overrides?.model && usedModel) {
         updatePatch.model = usedModel;
         if (usedProviderId) {

@@ -116,9 +116,17 @@ for (const type of ['image', 'video'] as const) {
     const seeded = { ...previous, seed: 7 };
     assert.partialDeepStrictEqual(retainOrderState(
       { ...undo, data: { ...undo.data, seed: 7 } }, seeded, true).data, warning);
-    // Upstream warnings are never cleared by this shortcut.
+    // Upstream warnings are never cleared by the take-field shortcut, but
+    // a fingerprint verdict settles them: restored upstream inputs clear
+    // the warning, a genuine upstream change keeps it.
     const upstream = { ...previous, staleReason: 'Upstream "Source" updated' };
     assert.equal(retainOrderState(undo, upstream, true).data.stale, true);
+    const upstreamProof = (verdict: boolean) => ({
+      previousNodes: [undo], incomingNodes: [undo], previousEdges: [],
+      falseWarningProofs: new Map([['n1', verdict]]),
+    });
+    assert.equal(retainOrderState(undo, upstream, true, false, upstreamProof(true)).data.stale, false);
+    assert.equal(retainOrderState(undo, upstream, true, false, upstreamProof(false)).data.stale, true);
     // A changed model or provider is a real edit: an unchanged lookup after
     // it must not clear the warning just because the prompt matches.
     const modelled = {
@@ -171,6 +179,15 @@ for (const type of ['image', 'video'] as const) {
       { ...undo, data: { ...undo.data, seed: 7, status: 'running' as const,
         takeHistory: fingerprinted.takeHistory } },
       fingerprinted, true, false, candidateContext), false);
+    // Upstream warnings and generation-only fingerprints are candidates too.
+    const upstreamFingerprinted = { ...fingerprinted, staleReason: 'Upstream "Source" updated' };
+    assert.equal(falseWarningProofCandidate(
+      { ...undo, data: { ...undo.data, seed: 7, takeHistory: upstreamFingerprinted.takeHistory } },
+      upstreamFingerprinted, true, false, candidateContext), true);
+    const generationOnly = { ...seeded, takeHistory: [{ ...t1, generationFingerprint: 'fp' }] };
+    assert.equal(falseWarningProofCandidate(
+      { ...undo, data: { ...undo.data, seed: 7, takeHistory: generationOnly.takeHistory } },
+      generationOnly, true, false, candidateContext), true);
   });
 
   test(`retainOrderState lets a legacy ${type} Undo of upstream or edge edits clear the warning`, () => {

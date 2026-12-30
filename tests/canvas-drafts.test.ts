@@ -248,3 +248,39 @@ test('saved draft comparison ignores only write metadata and object key order', 
     { nodes: [{ ...a, data: { ...a.data, revision: 'changed' } }, b] }, { edges: [{ id: 'e', source: 'a', target: 'b' }] },
   ]) assert.equal(draftAlreadySaved(draft, { ...draft, ...change }), false);
 });
+
+test('reconciled Undo intent survives unrelated remote edits but not genuine warnings', async t => {
+  const vite = await createTestViteModuleLoader(t);
+  const { reconciledHistoryRestore } = await vite.ssrLoadModule('/src/store/canvasPersistence.ts');
+  const media = { id: 'shot', type: 'image', position: { x: 0, y: 0 }, data: {
+    label: 'Shot', status: 'completed', prompt: 'original', stale: true,
+    staleReason: 'Upstream "Source" updated', staleSince: '2026-01-01T00:00:00.000Z',
+    activeTakeIndex: 0, takeHistory: [{ id: 'take-1', prompt: 'original' }],
+  } };
+  const source = { id: 'text', type: 'text', position: { x: 0, y: 0 },
+    data: { label: 'Source', status: 'idle', prompt: 'upstream' } };
+  const edge = { id: 'link', source: 'text', target: 'shot' };
+  const base = { ...doc, nodes: [media, source], edges: [edge] };
+  const undone = structuredClone(media);
+  Object.assign(undone.data, { stale: false, staleReason: undefined, staleSince: undefined });
+  const draft = { base, canvas: { ...base, nodes: [undone, source] }, past: [], future: [], historyRestore: true };
+  const merged = draft.canvas;
+  // Title, move, rename, batch count and an unrelated node are not relevant.
+  const unrelated = { ...source, id: 'notes', data: { ...source.data, prompt: 'notes' } };
+  const remote = { ...base, name: 'Renamed', revision: 'r2', nodes: [
+    { ...media, position: { x: 400, y: 300 }, data: { ...media.data, label: 'Renamed', batchCount: 2 } },
+    source, unrelated,
+  ] };
+  assert.equal(reconciledHistoryRestore(draft, remote, merged), true);
+  // A genuine upstream edit, a rewired edge, a new warning and a missing
+  // base all drop the intent so the server keeps the warning.
+  const upstreamEdit = { ...remote, nodes: [media, { ...source, data: { ...source.data, prompt: 'changed' } }] };
+  assert.equal(reconciledHistoryRestore(draft, upstreamEdit, merged), false);
+  assert.equal(reconciledHistoryRestore(draft, { ...remote, edges: [] }, merged), false);
+  const newWarning = { ...remote, nodes: [
+    { ...media, data: { ...media.data, staleSince: '2026-01-02T00:00:00.000Z' } }, source,
+  ] };
+  assert.equal(reconciledHistoryRestore(draft, newWarning, merged), false);
+  assert.equal(reconciledHistoryRestore({ ...draft, base: undefined }, remote, merged), false);
+  assert.equal(reconciledHistoryRestore({ ...draft, historyRestore: undefined }, remote, merged), false);
+});

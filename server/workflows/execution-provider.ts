@@ -181,6 +181,8 @@ export interface GenerationGateway {
     workflowPreflight?: boolean,
   ): Promise<void | ReadonlyMap<string, ModelDescriptor>>;
   resolveNodeModelBinding?(input: NodeModelBindingInput): Promise<NodeModelBindingResult>;
+  /** Catalog lookup for resolving a node's model outside a run. */
+  listModels?(opts?: { signal?: AbortSignal }): Promise<ModelDescriptor[]>;
 
   recoverVideo?(order: VideoOrder, update: VideoOrderUpdate, signal?: AbortSignal): Promise<Buffer | undefined>;
   implicitVideoModel?(node: CanvasNode, canvas: CanvasDocument, planned?: ReadonlySet<string>): Promise<ModelDescriptor | undefined>;

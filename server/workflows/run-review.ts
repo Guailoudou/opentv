@@ -101,25 +101,99 @@ export function fingerprint(snapshot: Awaited<ReturnType<typeof captureRunInputs
   return digest([projectId, canvasId, nodeId, request, incoming, aspectRatio, entities, lock, files]);
 }
 
-export async function takeFingerprints(store: ProjectStore, projectId: string, inputs: string | undefined, assets: AssetRef[],
+// Node fields that never change what a take was generated from. The batch
+// count is compared separately wherever a batch identity matters, and the
+// review fields only record verdicts about an already generated result.
+const NON_GENERATION_KEYS = [
+  'label', 'title', 'batchCount', 'adaptFrameReview', 'adaptFilmReview', 'adaptContinuity',
+  'autoCreateWorkflow', 'uploadState', 'voiceSource', 'previousVoice',
+];
+
+// Object member order can change when a canvas is serialized by another
+// client; it is not an edit. Arrays keep their order.
+function canonical(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value)
+    .filter(([, item]) => item !== undefined)
+    .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+    .map(([key, item]) => [key, canonical(item)]));
+}
+
+// Asset identity without display metadata the server may fill in later
+// (name, url, dimensions); consumed file contents are hashed separately.
+function assetCore(ref: unknown): unknown {
+  if (!ref || typeof ref !== 'object') return ref;
+  const { id, relativePath, sourceProjectId, kind, role, category } = ref as AssetRef;
+  return { id, relativePath, sourceProjectId, kind, role, category };
+}
+
+/**
+ * Fingerprint of the generation-relevant inputs only. Unlike fingerprint()
+ * above, which also identifies batches and orders recorded by older
+ * versions, this one is stored on the take so a later save can prove the
+ * selected take still matches its inputs after a rename, a batch-count
+ * change or a serialized field reorder.
+ */
+export function generationFingerprint(
+  snapshot: Awaited<ReturnType<typeof captureRunInputs>>, spec?: Partial<VideoSpec>,
+) {
+  const { projectId, canvasId, nodeId, inputs, incoming, aspectRatio, entities, lock, files } = snapshot;
+  const request: Record<string, unknown> = { ...inputs };
+  for (const key of NON_GENERATION_KEYS) delete request[key];
+  if (Array.isArray(request.inputAssets)) request.inputAssets = request.inputAssets.map(assetCore);
+  if (spec?.durationSec !== undefined) request.durationSec = spec.durationSec;
+  if (spec?.resolution !== undefined) request.resolution = spec.resolution;
+  const edges = incoming.map((entry) => {
+    const [edge, activeTakeIndex, outputText, outputAssets, prompt] = entry as
+      [CanvasEdge, number | undefined, string | undefined, AssetRef[] | undefined, string | undefined];
+    return [
+      [edge.source, edge.target, edge.sourceHandle ?? null, edge.targetHandle ?? null],
+      activeTakeIndex, outputText,
+      Array.isArray(outputAssets) ? outputAssets.map(assetCore) : outputAssets,
+      prompt,
+    ];
+  });
+  return digest(canonical(['generation-v1', projectId, canvasId, nodeId, request, edges,
+    aspectRatio, entities, lock, files]));
+}
+
+/** Generation fingerprint for a take being recorded, or undefined when the
+ * captured inputs no longer match the submitted batch they would describe. */
+export function submittedGenerationFingerprint(
+  snapshot: Awaited<ReturnType<typeof captureRunInputs>> | undefined,
+  pendingFingerprint: string | undefined, spec?: Partial<VideoSpec>,
+) {
+  return snapshot && (!pendingFingerprint || fingerprint(snapshot) === pendingFingerprint)
+    ? generationFingerprint(snapshot, spec) : undefined;
+}
+
+async function takeFileDigests(store: ProjectStore, projectId: string, assets: AssetRef[],
   canAccessProject: ProjectAccess | undefined) {
   const files = [];
   for (const ref of assets) {
     files.push([ref.id, ref.relativePath, await fileDigest(store, ref.sourceProjectId || projectId, ref.relativePath, canAccessProject)]);
   }
+  return files;
+}
+
+export async function takeFingerprints(store: ProjectStore, projectId: string, inputs: string | undefined, assets: AssetRef[],
+  canAccessProject: ProjectAccess | undefined, generationInputs?: string) {
+  const files = await takeFileDigests(store, projectId, assets, canAccessProject);
   return {
     inputFingerprint: inputs ? digest([inputs, files]) : undefined,
+    generationFingerprint: generationInputs ? digest([generationInputs, files]) : undefined,
     outputDigest: digest(files.map((file, index) => [assets[index].kind, file[2]])),
   };
 }
 
 export async function prepareTakeHistory(store: ProjectStore, projectId: string, take: NodeTake, comparison: CanvasNode,
-  inputs: string | undefined, canAccessProject: ProjectAccess | undefined) {
+  inputs: string | undefined, canAccessProject: ProjectAccess | undefined, generationInputs?: string) {
   // Compare against the selection before the batch, not its intermediate takes.
   const prior = comparison.data.takeHistory?.at(comparison.data.activeTakeIndex ?? -1);
   let priorDigest: string | undefined;
   if (take.outputAssets?.length) {
-    const fingerprints = await takeFingerprints(store, projectId, inputs, take.outputAssets, canAccessProject)
+    const fingerprints = await takeFingerprints(store, projectId, inputs, take.outputAssets, canAccessProject, generationInputs)
       // fail-open: missing fingerprints disable reuse without discarding saved media.
       .catch(() => undefined);
     if (fingerprints) Object.assign(take, fingerprints);
@@ -142,14 +216,30 @@ export async function prepareTakeHistory(store: ProjectStore, projectId: string,
 
 // A warning-only legacy Undo of a connected or configured node is
 // byte-identical to an unchanged lookup, and the take fields alone cannot
-// vouch for seed, negative prompt or upstream text. The take's input
-// fingerprint can: it hashes every captured generation input, the
-// incoming edges and upstream outputs, and the consumed file contents.
-// A match proves the warning false; a mismatch proves the saved inputs
-// differ from the captured ones (e.g. a seed cleared after generation),
-// vetoing the take-field shortcut. Only warning-clearing saves with
-// unchanged inputs pay for hashing, and a failure to recompute leaves
+// vouch for seed, negative prompt or upstream text. The take's fingerprints
+// can: they hash every captured generation input, the incoming edges and
+// upstream outputs, and the consumed file contents. A match proves the
+// warning false, including an upstream warning whose inputs were restored;
+// a mismatch proves the saved inputs differ from the captured ones (e.g. a
+// seed cleared after generation), vetoing the take-field shortcut. Takes
+// recorded before generationFingerprint existed only carry the legacy
+// fingerprint, which also covers display metadata, so a rename of such a
+// take still mismatches and keeps the warning. Only warning-clearing saves
+// with unchanged inputs pay for hashing, and a failure to recompute leaves
 // the take-field verdict in place.
+/** Resolved-model lookup for proveFalseWarnings, fetching the catalog at
+ * most once. Only a video node with an unset mode ever calls it. */
+export function modelResolver(providers: {
+  listModels?(opts?: { signal?: AbortSignal }): Promise<ModelDescriptor[]>;
+}) {
+  let models: Promise<ModelDescriptor[]> | undefined;
+  return async (node: CanvasNode) => {
+    if (!providers.listModels) return undefined;
+    models ??= providers.listModels({});
+    return reviewModel(node, await models);
+  };
+}
+
 export async function proveFalseWarnings(
   store: ProjectStore,
   existing: CanvasDocument,
@@ -157,6 +247,7 @@ export async function proveFalseWarnings(
   historyRestore: boolean,
   incomingEdges: CanvasEdge[] | undefined,
   existingById: Map<string, CanvasNode>,
+  resolveModel?: (node: CanvasNode) => Promise<ModelDescriptor | undefined>,
 ): Promise<ReadonlyMap<string, boolean>> {
   const context: CanvasSaveContext = { previousNodes: existing.nodes, incomingNodes, previousEdges: existing.edges, incomingEdges };
   const candidates = incomingNodes.filter((incoming) => {
@@ -183,23 +274,45 @@ export async function proveFalseWarnings(
     if (prev.data.referenceLinks?.length) continue;
     const sources = new Set(saved.edges.filter((edge) => edge.target === incoming.id).map((edge) => edge.source));
     if (saved.nodes.some((node) => sources.has(node.id) && node.data.outputAssets?.some(isTemplateMedia))) continue;
-    const snapshot = await captureRunInputs(store, project, saved, incoming, undefined)
+    // Generation captured the take with the resolved model. Without the
+    // descriptor, a compatible video model with an unset mode can resolve
+    // to text-to-video here and consume different references, so resolve
+    // the model the same way reviewRun does. A failed lookup disables the
+    // proof rather than vetoing the take-field shortcut on a guess.
+    let model: ModelDescriptor | undefined;
+    if (incoming.type === 'video' && !incoming.data.mode?.trim() && resolveModel) {
+      try {
+        model = await resolveModel(incoming);
+      } catch {
+        continue;
+      }
+    }
+    const snapshot = await captureRunInputs(store, project, saved, incoming, undefined, undefined, model)
       // fail-open: unreadable inputs disable the proof, never the save
       .catch(() => undefined);
     if (!snapshot) continue;
     // Video takes fingerprint the resolved spec, which may fill in a
-    // duration/resolution the node left unset; try the recorded values too.
-    const specs = [undefined,
-      ...(take.durationSec !== undefined || take.resolution !== undefined
-        ? [{ durationSec: take.durationSec, resolution: take.resolution }] : [])];
-    for (const spec of specs) {
-      const fingerprints = await takeFingerprints(store, existing.projectId, fingerprint(snapshot, spec), take.outputAssets!, undefined)
-        // fail-open: a missing output asset cannot prove the warning false
-        .catch(() => undefined);
-      const inputFingerprint = fingerprints?.inputFingerprint;
-      if (inputFingerprint !== undefined) proven.set(incoming.id, inputFingerprint === take.inputFingerprint);
-      if (proven.get(incoming.id)) break;
-    }
+    // duration/resolution the node left unset. The recorded values may
+    // only fill missing fields: an explicit current setting that differs
+    // from the take is a real edit whose warning must survive.
+    const recorded: Partial<VideoSpec> = {
+      ...(incoming.data.durationSec === undefined && take.durationSec !== undefined
+        ? { durationSec: take.durationSec } : {}),
+      ...(incoming.data.resolution === undefined && take.resolution !== undefined
+        ? { resolution: take.resolution } : {}),
+    };
+    const specs = [undefined, ...(Object.keys(recorded).length ? [recorded] : [])];
+    const variants = specs.flatMap((spec) => [
+      ...(take.inputFingerprint ? [[fingerprint(snapshot, spec), take.inputFingerprint] as const] : []),
+      ...(take.generationFingerprint
+        ? [[generationFingerprint(snapshot, spec), take.generationFingerprint] as const] : []),
+    ]);
+    // Hash the output assets once for every spec and fingerprint variant.
+    const files = await takeFileDigests(store, existing.projectId, take.outputAssets!, undefined)
+      // fail-open: a missing output asset cannot prove the warning false
+      .catch(() => undefined);
+    if (!files) continue;
+    proven.set(incoming.id, variants.some(([inputs, stored]) => digest([inputs, files]) === stored));
   }
   return proven;
 }
@@ -229,12 +342,18 @@ export async function reviewRun(store: ProjectStore, projectId: string, canvasId
     if (node.data.referenceLinks?.length && referenceProtocol(reviewModel(node, models)?.compatible?.protocol)) continue;
     const canReuseUpscale = rows[i].state === 'confirm' && ('all' in scope || targets.size > 1);
     if ((rows[i].state !== 'run' && !canReuseUpscale) || node.data.stale || node.data.status !== 'completed' ||
-        !take?.inputFingerprint || !assets?.length || !['image', 'video'].includes(node.type) ||
+        (!take?.inputFingerprint && !take?.generationFingerprint) || !assets?.length ||
+        !['image', 'video'].includes(node.type) ||
         take.modelId !== node.data.model || (node.data.providerId && take.providerId !== node.data.providerId)) continue;
     try {
-      const input = fingerprint(await captureRunInputs(store, project, canvas, node, canAccessProject,
-        undefined, reviewModel(node, models)));
-      if (take.inputFingerprint !== (await takeFingerprints(store, projectId, input, assets, canAccessProject)).inputFingerprint) continue;
+      const snapshot = await captureRunInputs(store, project, canvas, node, canAccessProject,
+        undefined, reviewModel(node, models));
+      const input = fingerprint(snapshot);
+      const fingerprints = await takeFingerprints(store, projectId, input, assets, canAccessProject,
+        generationFingerprint(snapshot));
+      // A rename or batch-count change must not force regeneration either.
+      if (take.inputFingerprint !== fingerprints.inputFingerprint &&
+          take.generationFingerprint !== fingerprints.generationFingerprint) continue;
       for (const ref of assets) {
         if (ref.kind !== 'image' && ref.kind !== 'video') throw new Error('Unexpected take output');
         const absPath = await resolveInputAsset(store, ref.sourceProjectId || projectId, ref.relativePath, canAccessProject);

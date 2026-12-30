@@ -146,7 +146,8 @@ function upstreamInputsUnchanged(nodeId: string, context: CanvasSaveContext): bo
 
 // Self-edit warnings from the web store (both locales; the zh copy is
 // built from code points to keep source literals CJK-free). Upstream
-// warnings name the source node and are never cleared by this shortcut.
+// warnings name the source node and are never cleared by the take-field
+// shortcut below; only a fingerprint verdict can clear them.
 const SELF_STALE_REASONS = new Set([
   'Parameters changed',
   String.fromCharCode(0x53c2, 0x6570, 0x5df2, 0x4fee, 0x6539),
@@ -181,13 +182,16 @@ function warningAlreadyFalse(
   previous: CanvasNodeData,
   context?: CanvasSaveContext,
 ): boolean {
-  if (!previous.staleReason || !SELF_STALE_REASONS.has(previous.staleReason)) return false;
   // A fingerprint verdict covers every captured input, including connected
-  // upstream text and configured settings the take fields do not record.
-  // A mismatch also catches settings cleared after generation, which leave
-  // no trace in the take fields and would otherwise look already false.
+  // upstream text and configured settings the take fields do not record, so
+  // it settles upstream warnings as well as self-edit ones: restoring the
+  // upstream inputs the take was generated from makes the warning false,
+  // while a genuine upstream change mismatches. A mismatch also catches
+  // settings cleared after generation, which leave no trace in the take
+  // fields and would otherwise look already false.
   const proof = context?.falseWarningProofs?.get(incoming.id);
   if (proof !== undefined) return proof;
+  if (!previous.staleReason || !SELF_STALE_REASONS.has(previous.staleReason)) return false;
   if (context && (indexesFor(context).sourcesByTarget.get(incoming.id)?.size ?? 0) > 0) return false;
   const take = previous.takeHistory?.at(previous.activeTakeIndex ?? -1);
   if (!take || (previous.prompt?.trim() ?? '') !== take.prompt.trim()) return false;
@@ -253,10 +257,9 @@ export function falseWarningProofCandidate(
 ): boolean {
   const settledMedia = settledMediaNode(incoming, previous, mediaBatches);
   if (!settledMedia || historyRestore || !previous.stale || incoming.data.stale) return false;
-  if (!previous.staleReason || !SELF_STALE_REASONS.has(previous.staleReason)) return false;
   if (!sameMediaSelection(previous, incoming.data) || lookupEvidence(incoming, previous, settledMedia)) return false;
   const take = previous.takeHistory?.at(previous.activeTakeIndex ?? -1);
-  if (!take?.inputFingerprint || !take.outputAssets?.length) return false;
+  if ((!take?.inputFingerprint && !take?.generationFingerprint) || !take.outputAssets?.length) return false;
   return generationInputsEqual(previous, incoming.data, false) &&
     upstreamInputsUnchanged(incoming.id, context);
 }

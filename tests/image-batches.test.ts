@@ -99,8 +99,8 @@ test('default off matches the main POSTs and canvas fields without any ledger', 
   ]);
   assert.deepEqual(node.data.takeHistory?.map(take => Object.keys(take).sort()), [
     ['aspectRatio', 'costUsd', 'createdAt', 'id', 'modelId', 'outputAssets', 'prompt', 'providerId'],
-    ['aspectRatio', 'costUsd', 'createdAt', 'durationMs', 'id', 'inputFingerprint', 'mode', 'modelId', 'outputAssets',
-      'outputDigest', 'outputMetadataSource', 'outscale', 'prompt', 'providerId'],
+    ['aspectRatio', 'costUsd', 'createdAt', 'durationMs', 'generationFingerprint', 'id', 'inputFingerprint', 'mode',
+      'modelId', 'outputAssets', 'outputDigest', 'outputMetadataSource', 'outscale', 'prompt', 'providerId'],
   ]);
   assert.equal(node.data.outputAssets?.length, 2);
   assert.deepEqual(batches(), []);
