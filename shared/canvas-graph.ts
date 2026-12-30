@@ -1,4 +1,32 @@
-import type { AspectRatio, CanvasEdge, CanvasNode, NodeType } from './types.ts';
+import type { AspectRatio, CanvasEdge, CanvasNode, CanvasNodeData, NodeType } from './types.ts';
+
+/**
+ * Node fields whose edit marks the node (and its downstream) stale. The web
+ * store uses this when an edit lands; the server uses the same list to tell a
+ * legacy Undo of such an edit apart from an unchanged older-client save.
+ */
+export const STALE_TRIGGER_KEYS: ReadonlyArray<keyof CanvasNodeData> = [
+  'prompt',
+  'negativePrompt',
+  'dialogueText',
+  'model',
+  'providerId',
+  'mode',
+  'aspectRatio',
+  'resolution',
+  'outscale', 'videoUpscaleUrl',
+  'durationSec',
+  'generateAudio',
+  'voiceId',
+  'speakerVoice',
+  'audioTrackKind',
+  'seed',
+  'presets',
+  'inputAssets', 'imageMask', 'imageExpand', 'referenceLinks',
+  'scriptShots',
+  'outputAssets',
+  'outputText',
+];
 
 export type AlignMode = 'left' | 'top' | 'center-y' | 'distribute-x';
 

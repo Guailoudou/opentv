@@ -81,7 +81,58 @@ for (const type of ['image', 'video'] as const) {
     // A legacy Undo reverts the prompt with the warning and still clears it.
     const undo: CanvasNode = { ...lookup, data: { ...lookup.data, prompt: 'original' } };
     assert.equal(retainOrderState(undo, previous, true).data.stale, false);
+    // The same holds for every other generation setting, not just prompt/seed.
+    for (const patch of [
+      { aspectRatio: '16:9' as const }, { resolution: '2K' }, { negativePrompt: 'blurry' },
+      { model: 'other' }, { durationSec: 5 }, { inputAssets: [] },
+    ]) {
+      const edited = { ...previous, ...patch };
+      assert.equal(retainOrderState(lookup, edited, true).data.stale, false, JSON.stringify(patch));
+    }
     // Current clients mark history restores explicitly.
     assert.equal(retainOrderState(lookup, previous, true, true).data.stale, false);
+  });
+
+  test(`retainOrderState lets a legacy ${type} Undo of upstream or edge edits clear the warning`, () => {
+    const t1 = take('t1');
+    const warning = { stale: true, staleReason: 'upstream changed', staleSince: '2026-01-01T00:00:00.000Z' };
+    const media: CanvasNode = {
+      id: 'n1', type, position: { x: 0, y: 0 },
+      data: {
+        label: 'Media', nodeType: type, status: 'completed', lastJobId: 'job-1', prompt: 'shot',
+        activeTakeIndex: 0, outputAssets: t1.outputAssets, takeHistory: [t1], ...warning,
+      },
+    };
+    const source: CanvasNode = {
+      id: 'text', type: 'text', position: { x: 0, y: 0 },
+      data: { label: 'Source', nodeType: 'text', status: 'completed', prompt: 'changed', outputText: 'changed' },
+    };
+    const edge = { id: 'link', source: 'text', target: 'n1' };
+    const lookup: CanvasNode = { ...media, data: { ...media.data, stale: false, staleReason: undefined, staleSince: undefined } };
+    const context = (incomingNodes: CanvasNode[], incomingEdges = [edge]) => ({
+      previousNodes: [media, source], incomingNodes, previousEdges: [edge], incomingEdges,
+    });
+    // Unchanged lookup with the upstream node and edge intact keeps it.
+    assert.partialDeepStrictEqual(
+      retainOrderState(lookup, media.data, true, false, context([lookup, source])).data, warning);
+    // Undo of the upstream text edit clears it.
+    const undoneSource = { ...source, data: { ...source.data, prompt: 'upstream', outputText: 'upstream' } };
+    assert.equal(retainOrderState(lookup, media.data, true, false, context([lookup, undoneSource])).data.stale, false);
+    // Undo that removes the connection clears it.
+    assert.equal(retainOrderState(lookup, media.data, true, false, context([lookup, source], [])).data.stale, false);
+    // Undo that drops the upstream node entirely clears it.
+    assert.equal(retainOrderState(lookup, media.data, true, false, context([lookup], [])).data.stale, false);
+    // An unrelated node's edit does not clear it.
+    const unrelated: CanvasNode = {
+      id: 'other', type: 'text', position: { x: 0, y: 0 },
+      data: { label: 'Other', nodeType: 'text', status: 'idle', prompt: 'edited' },
+    };
+    const previousOther = { ...unrelated, data: { ...unrelated.data, prompt: 'before' } };
+    assert.partialDeepStrictEqual(retainOrderState(lookup, media.data, true, false, {
+      previousNodes: [media, source, previousOther],
+      incomingNodes: [lookup, source, unrelated],
+      previousEdges: [edge],
+      incomingEdges: [edge],
+    }).data, warning);
   });
 }

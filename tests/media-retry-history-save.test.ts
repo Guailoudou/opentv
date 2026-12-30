@@ -122,6 +122,10 @@ for (const kind of ['image', 'video'] as const) {
   for (const [scenario, connected, localPrompt, edit, client] of [
     ['old editor prompt', false, 'original', 'prompt', 'legacy'],
     ['old editor seed', false, 'original', 'seed', 'legacy'],
+    ['old editor aspect ratio', false, 'original', 'aspectRatio', 'legacy'],
+    ['old editor resolution', false, 'original', 'resolution', 'legacy'],
+    ['old editor negative prompt', false, 'original', 'negativePrompt', 'legacy'],
+    ['old editor upstream text', true, 'original', 'text', 'legacy'],
     ['interrupted prompt', false, 'original', 'prompt', 'draft'],
     ['prompt', false, 'original', 'prompt'],
     ['seed', false, 'original', 'seed'],
@@ -179,7 +183,11 @@ for (const kind of ['image', 'video'] as const) {
     });
     const state = useAppStore.getState();
     const target = edit === 'text' ? 1 : 0;
-    const patch = edit === 'seed' ? { seed: 42 } : { prompt: 'changed' };
+    const patch = edit === 'seed' ? { seed: 42 }
+      : edit === 'aspectRatio' ? { aspectRatio: '16:9' as const }
+      : edit === 'resolution' ? { resolution: '2K' }
+      : edit === 'negativePrompt' ? { negativePrompt: 'blurry' }
+      : { prompt: 'changed' };
     state.updateNode(original.nodes[target].id, patch, true, true);
     assert.ok(await canvasSaves.flushAll());
     const edited = await read();
@@ -204,6 +212,9 @@ for (const kind of ['image', 'video'] as const) {
     await state.runStaleNodes();
     const { prompt, stale, staleReason, staleSince, takeHistory } = restored.nodes[0].data;
     assert.equal(prompt, localPrompt);
+    for (const key of Object.keys(patch)) {
+      assert.deepEqual(restored.nodes[target].data[key], original.nodes[target].data[key]);
+    }
     assert.equal(restored.nodes[0].data.seed, original.nodes[0].data.seed);
     if (connected) assert.equal(restored.nodes[1].data.prompt, 'upstream');
     assert.deepEqual(takeHistory, original.nodes[0].data.takeHistory);
