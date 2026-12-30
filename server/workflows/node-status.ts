@@ -1,4 +1,5 @@
 import { STALE_TRIGGER_KEYS } from '../../shared/canvas-graph.ts';
+import { resolveModelAlias } from '../../shared/model-presets.ts';
 import type { CanvasEdge, CanvasNode, CanvasNodeData, NodeStatus, WorkflowJob } from '../../shared/types.ts';
 
 export const transientExecutionKeys = new Set([
@@ -55,6 +56,14 @@ export interface CanvasSaveContext {
   previousEdges: CanvasEdge[];
   /** Undefined when the save carries nodes only; edges are then unchanged. */
   incomingEdges?: CanvasEdge[];
+  /**
+   * Fingerprint verdicts by node id: true when the selected take's input
+   * fingerprint matches the saved inputs (the warning is already false,
+   * even for connected or configured inputs the take fields cannot vouch
+   * for), false when it does not (the saved inputs differ from the ones
+   * that produced the take, vetoing the take-field shortcut below).
+   */
+  falseWarningProofs?: ReadonlyMap<string, boolean>;
 }
 
 interface SaveIndexes {
@@ -147,14 +156,25 @@ const SELF_STALE_REASONS = new Set([
 // prompt, revert it, then Undo) and an unchanged older-client lookup send
 // byte-identical saves, so the only distinguishing evidence is the selected
 // take itself: when it proves the current inputs are the ones that produced
-// it, the warning is already false and clearing it spends nothing. Inputs
-// the take cannot vouch for must be unset, and any connected upstream node
-// (whose text is folded into the take prompt) disqualifies the shortcut.
+// it, the warning is already false and clearing it spends nothing. Without
+// a fingerprint match, inputs the take cannot vouch for must be unset, and
+// any connected upstream node (whose text is folded into the take prompt)
+// disqualifies the shortcut.
 const UNRECORDED_GENERATION_KEYS: ReadonlyArray<keyof CanvasNodeData> = [
   'negativePrompt', 'dialogueText', 'speakerVoice', 'generateAudio', 'seed',
   'presets', 'inputAssets', 'imageMask', 'imageExpand', 'referenceLinks',
   'scriptShots', 'videoUpscaleUrl', 'outputText',
 ];
+
+// The take records the model the provider used, which may be the resolved
+// id behind the node's alias (or the account-prefixed form of it). Compare
+// both sides through the same alias resolution so only a real model change
+// counts; an unresolvable skew keeps the warning, the safe direction.
+function sameModel(nodeModel: string | undefined, takeModelId: string | undefined): boolean {
+  if (!nodeModel || !takeModelId) return true;
+  const normalize = (model: string) => resolveModelAlias(model.trim().replace(/^opendesign:/, ''));
+  return normalize(nodeModel) === normalize(takeModelId);
+}
 
 function warningAlreadyFalse(
   incoming: CanvasNode,
@@ -162,14 +182,21 @@ function warningAlreadyFalse(
   context?: CanvasSaveContext,
 ): boolean {
   if (!previous.staleReason || !SELF_STALE_REASONS.has(previous.staleReason)) return false;
+  // A fingerprint verdict covers every captured input, including connected
+  // upstream text and configured settings the take fields do not record.
+  // A mismatch also catches settings cleared after generation, which leave
+  // no trace in the take fields and would otherwise look already false.
+  const proof = context?.falseWarningProofs?.get(incoming.id);
+  if (proof !== undefined) return proof;
   if (context && (indexesFor(context).sourcesByTarget.get(incoming.id)?.size ?? 0) > 0) return false;
   const take = previous.takeHistory?.at(previous.activeTakeIndex ?? -1);
   if (!take || (previous.prompt?.trim() ?? '') !== take.prompt.trim()) return false;
+  if (!sameModel(previous.model, take.modelId)) return false;
   // Settings the take recorded (resolved values, so an unset node field is
   // not a mismatch): an explicit node value that differs is a real edit
-  // whose warning must survive. Model/provider are excluded because the
-  // take records the resolved model, not the node's alias.
+  // whose warning must survive.
   const recorded: Array<[unknown, unknown]> = [
+    [previous.providerId, take.providerId],
     [previous.mode, take.mode],
     [previous.outscale, take.outscale],
     [previous.aspectRatio, take.aspectRatio],
@@ -186,6 +213,54 @@ function warningAlreadyFalse(
   });
 }
 
+function restoredSelection(previous: CanvasNodeData, data: CanvasNodeData, settledMedia: boolean) {
+  const history = previous.takeHistory;
+  const sent = data.takeHistory;
+  // Undo can restore a different selection from before recovery appended a take.
+  // Resolve an implicit selection against that snapshot before extending it.
+  return settledMedia && history && sent && sent.length > 0 && history.length > sent.length &&
+    sent.every((take, index) => take.id === history[index].id)
+    ? { takeHistory: history, activeTakeIndex: data.activeTakeIndex ?? sent.length - 1 }
+    : undefined;
+}
+
+function settledMediaNode(incoming: CanvasNode, previous: CanvasNodeData, mediaBatches: boolean) {
+  return mediaBatches && (incoming.type === 'image' || incoming.type === 'video') &&
+    (previous.status === 'completed' || previous.status === 'error');
+}
+
+// Evidence the save is an older client's lookup rather than an Undo: it
+// rewrites the settled status/errors, or it predates a delivered take.
+function lookupEvidence(incoming: CanvasNode, previous: CanvasNodeData, settledMedia: boolean) {
+  const { data } = incoming;
+  return data.status !== previous.status || data.errorMessage !== previous.errorMessage ||
+    data.errorCode !== previous.errorCode || restoredSelection(previous, data, settledMedia);
+}
+
+/**
+ * True when a fingerprint verdict could settle this save's self-edit
+ * warning, so the check is worth its file hashing. Lookup evidence, a
+ * history restore and changed inputs never reach the fingerprint: the
+ * first two decide the warning on their own, and changed inputs are an
+ * Undo reverting an edit rather than a warning-only save.
+ */
+export function falseWarningProofCandidate(
+  incoming: CanvasNode,
+  previous: CanvasNodeData,
+  mediaBatches: boolean,
+  historyRestore: boolean,
+  context: CanvasSaveContext,
+): boolean {
+  const settledMedia = settledMediaNode(incoming, previous, mediaBatches);
+  if (!settledMedia || historyRestore || !previous.stale || incoming.data.stale) return false;
+  if (!previous.staleReason || !SELF_STALE_REASONS.has(previous.staleReason)) return false;
+  if (!sameMediaSelection(previous, incoming.data) || lookupEvidence(incoming, previous, settledMedia)) return false;
+  const take = previous.takeHistory?.at(previous.activeTakeIndex ?? -1);
+  if (!take?.inputFingerprint || !take.outputAssets?.length) return false;
+  return generationInputsEqual(previous, incoming.data, false) &&
+    upstreamInputsUnchanged(incoming.id, context);
+}
+
 export function retainOrderState(
   incoming: CanvasNode,
   previous: CanvasNodeData,
@@ -195,16 +270,8 @@ export function retainOrderState(
 ) {
   const { batchWarning, videoOrderCheck, status, errorMessage, errorCode } = previous;
   const { data } = incoming;
-  const settledMedia = mediaBatches && (incoming.type === 'image' || incoming.type === 'video') &&
-    (status === 'completed' || status === 'error');
-  const history = previous.takeHistory;
-  const sent = data.takeHistory;
-  // Undo can restore a different selection from before recovery appended a take.
-  // Resolve an implicit selection against that snapshot before extending it.
-  const restored = settledMedia && history && sent && sent.length > 0 && history.length > sent.length &&
-    sent.every((take, index) => take.id === history[index].id)
-    ? { takeHistory: history, activeTakeIndex: data.activeTakeIndex ?? sent.length - 1 }
-    : undefined;
+  const settledMedia = settledMediaNode(incoming, previous, mediaBatches);
+  const restored = restoredSelection(previous, data, settledMedia);
   // A lookup in an older renderer can write running, error or completed for the same selection.
   if (settledMedia && sameMediaSelection(previous, data)) {
     // Legacy Undo restores the settled order fields along with whatever it
@@ -212,14 +279,16 @@ export function retainOrderState(
     // update, predates its delivery, or leaves every generation input --
     // the node's own settings, its upstream nodes and their edges --
     // untouched, so an older client's unchanged lookup cannot drop it while
-    // an Undo of any of those edits still clears it. Only a save that is
-    // actually clearing a warning pays for the upstream comparison, so
-    // position-only saves on large canvases skip ancestor traversal.
-    const clearing = previous.stale && !data.stale && !historyRestore &&
-      !warningAlreadyFalse(incoming, previous, context);
-    const lookup = clearing && (data.status !== status || data.errorMessage !== errorMessage ||
-      data.errorCode !== errorCode || restored ||
-      (generationInputsEqual(previous, data, false) &&
+    // an Undo of any of those edits still clears it. Lookup evidence keeps
+    // the warning even when it looks false: a setting cleared after
+    // generation (seed, negative prompt) leaves no trace in the take, so
+    // only an unchanged save may clear a warning the take vouches against.
+    // Only a save that is actually clearing a warning pays for the upstream
+    // comparison, so position-only saves on large canvases skip traversal.
+    const clearing = previous.stale && !data.stale && !historyRestore;
+    const lookup = clearing && (lookupEvidence(incoming, previous, settledMedia) ||
+      (!warningAlreadyFalse(incoming, previous, context) &&
+        generationInputsEqual(previous, data, false) &&
         (!context || upstreamInputsUnchanged(incoming.id, context))));
     return { ...incoming, data: { ...data, status, errorMessage, errorCode, batchWarning, videoOrderCheck,
       ...(lookup && {

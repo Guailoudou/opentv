@@ -1,4 +1,4 @@
-import { transientExecutionKeys } from './node-status.ts';
+import { falseWarningProofCandidate, transientExecutionKeys, type CanvasSaveContext } from './node-status.ts';
 import { imageInputKey } from '../../shared/rejected-image.ts';
 import { isVideoEditOrder, workflowEditOrders } from '../../shared/video-order-inputs.ts';
 import { fluxVideo, type VideoUpscaleReview } from '../../shared/video-upscale.ts';
@@ -11,7 +11,7 @@ import { localizeTemplateInputs, templateImageCachePath } from './template-input
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { resolveCanvasVideoMode, validationMessage, canvasMediaInputs, getOrderedIncomingEntries, isWorkflowSource, collectConsumedNodeMediaRefs, NodeValidationError, applyNodeOverrides, validateCanvasWorkflowInputs } from '../../shared/node-validation.ts';
-import type { AssetRef, CanvasDocument, CanvasNode, NodeTake, ModelDescriptor, ProjectMetadata, VideoOrder } from '../../shared/types.ts';
+import type { AssetRef, CanvasDocument, CanvasEdge, CanvasNode, NodeTake, ModelDescriptor, ProjectMetadata, VideoOrder } from '../../shared/types.ts';
 import { reviewModel, reviewRow, type RunChoice, type RunConfirmation, type RunReview, type RunRow } from '../../shared/run-review.ts';
 import type { VideoSpec, WorkflowScope } from '../../shared/workflow-scope.ts';
 import { CanvasRevisionConflictError, type ProjectStore } from '../projects/store.ts';
@@ -138,6 +138,70 @@ export async function prepareTakeHistory(store: ProjectStore, projectId: string,
     }
     return { takeHistory: [...history, take], activeTakeIndex: history.length };
   };
+}
+
+// A warning-only legacy Undo of a connected or configured node is
+// byte-identical to an unchanged lookup, and the take fields alone cannot
+// vouch for seed, negative prompt or upstream text. The take's input
+// fingerprint can: it hashes every captured generation input, the
+// incoming edges and upstream outputs, and the consumed file contents.
+// A match proves the warning false; a mismatch proves the saved inputs
+// differ from the captured ones (e.g. a seed cleared after generation),
+// vetoing the take-field shortcut. Only warning-clearing saves with
+// unchanged inputs pay for hashing, and a failure to recompute leaves
+// the take-field verdict in place.
+export async function proveFalseWarnings(
+  store: ProjectStore,
+  existing: CanvasDocument,
+  incomingNodes: CanvasNode[],
+  historyRestore: boolean,
+  incomingEdges: CanvasEdge[] | undefined,
+  existingById: Map<string, CanvasNode>,
+): Promise<ReadonlyMap<string, boolean>> {
+  const context: CanvasSaveContext = { previousNodes: existing.nodes, incomingNodes, previousEdges: existing.edges, incomingEdges };
+  const candidates = incomingNodes.filter((incoming) => {
+    const prev = existingById.get(incoming.id);
+    return prev && falseWarningProofCandidate(incoming, prev.data, store.mediaBatches, historyRestore, context);
+  });
+  const proven = new Map<string, boolean>();
+  if (!candidates.length) return proven;
+  // fail-open: without the project the fingerprint cannot be recomputed
+  const project = await store.getProject(existing.projectId).catch(() => undefined);
+  if (!project) return proven;
+  // Prove against the state being saved, not the settled state it replaces.
+  const incomingById = new Map(incomingNodes.map((node) => [node.id, node]));
+  const saved: CanvasDocument = {
+    ...existing,
+    nodes: existing.nodes.map((node) => incomingById.get(node.id) ?? node),
+    edges: incomingEdges ?? existing.edges,
+  };
+  for (const incoming of candidates) {
+    const prev = existingById.get(incoming.id)!;
+    const take = prev.data.takeHistory!.at(prev.data.activeTakeIndex ?? -1)!;
+    // External references can change behind an unchanged URL, and template
+    // media localization may download; neither belongs in a canvas save.
+    if (prev.data.referenceLinks?.length) continue;
+    const sources = new Set(saved.edges.filter((edge) => edge.target === incoming.id).map((edge) => edge.source));
+    if (saved.nodes.some((node) => sources.has(node.id) && node.data.outputAssets?.some(isTemplateMedia))) continue;
+    const snapshot = await captureRunInputs(store, project, saved, incoming, undefined)
+      // fail-open: unreadable inputs disable the proof, never the save
+      .catch(() => undefined);
+    if (!snapshot) continue;
+    // Video takes fingerprint the resolved spec, which may fill in a
+    // duration/resolution the node left unset; try the recorded values too.
+    const specs = [undefined,
+      ...(take.durationSec !== undefined || take.resolution !== undefined
+        ? [{ durationSec: take.durationSec, resolution: take.resolution }] : [])];
+    for (const spec of specs) {
+      const fingerprints = await takeFingerprints(store, existing.projectId, fingerprint(snapshot, spec), take.outputAssets!, undefined)
+        // fail-open: a missing output asset cannot prove the warning false
+        .catch(() => undefined);
+      const inputFingerprint = fingerprints?.inputFingerprint;
+      if (inputFingerprint !== undefined) proven.set(incoming.id, inputFingerprint === take.inputFingerprint);
+      if (proven.get(incoming.id)) break;
+    }
+  }
+  return proven;
 }
 
 export async function reviewRun(store: ProjectStore, projectId: string, canvasId: string, scope: WorkflowScope,

@@ -256,7 +256,7 @@ test('OPEND-7395: 6-node batch on quota=1 clears stale errors upfront, queues cl
     // 3. Reconcile & mergeClientCanvasNodes preserve queued nodes.
     const reconciled = await studio.executor.reconcileCanvasExecutionState(midCanvas);
     assert.equal(reconciled.nodes.filter((n) => n.data.status === 'queued').length, 5);
-    const merged = studio.executor.mergeClientCanvasNodes(midCanvas, midCanvas.nodes);
+    const merged = await studio.executor.mergeClientCanvasNodes(midCanvas, midCanvas.nodes);
     assert.equal(merged.filter((n) => n.data.status === 'queued').length, 5);
 
     // 4. Double-clicking a queued video node rejects without placing a duplicate order.

@@ -1103,11 +1103,11 @@ export async function createServer(
     const { canvas } = await store.mutateCanvas(
       projectId,
       canvasId,
-      (existing) => ({
+      async (existing) => ({
         patch: {
           ...(body.name !== undefined ? { name: body.name } : {}),
           ...(body.nodes !== undefined
-            ? { nodes: executor.mergeClientCanvasNodes(existing, body.nodes, body.historyRestore === true, body.edges) }
+            ? { nodes: await executor.mergeClientCanvasNodes(existing, body.nodes, body.historyRestore === true, body.edges) }
             : {}),
           ...(body.edges !== undefined ? { edges: body.edges } : {}),
           ...(body.groups !== undefined ? { groups: body.groups } : {}),

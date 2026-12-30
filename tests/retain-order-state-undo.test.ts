@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { retainOrderState } from '../server/workflows/node-status.ts';
+import { falseWarningProofCandidate, retainOrderState } from '../server/workflows/node-status.ts';
 import type { CanvasNode } from '../shared/types.ts';
 
 function take(id: string) {
@@ -119,6 +119,58 @@ for (const type of ['image', 'video'] as const) {
     // Upstream warnings are never cleared by this shortcut.
     const upstream = { ...previous, staleReason: 'Upstream "Source" updated' };
     assert.equal(retainOrderState(undo, upstream, true).data.stale, true);
+    // A changed model or provider is a real edit: an unchanged lookup after
+    // it must not clear the warning just because the prompt matches.
+    const modelled = {
+      ...previous, model: 'other-model', providerId: 'other-provider',
+      takeHistory: [{ ...t1, modelId: 'model-a', providerId: 'provider-a' }],
+    };
+    assert.partialDeepStrictEqual(retainOrderState(
+      { ...undo, data: { ...undo.data, model: 'other-model', providerId: 'other-provider',
+        takeHistory: modelled.takeHistory } }, modelled, true).data, warning);
+    // The node's alias for the take's resolved model is not a change.
+    const aliased = {
+      ...previous, model: 'opendesign:nano-banana-3', providerId: 'opendesign-account',
+      takeHistory: [{ ...t1, modelId: 'google/nano-banana-3/text-to-image', providerId: 'opendesign-account' }],
+    };
+    assert.equal(retainOrderState(
+      { ...undo, data: { ...undo.data, model: aliased.model, providerId: aliased.providerId,
+        takeHistory: aliased.takeHistory } }, aliased, true).data.stale, false);
+    // Lookup evidence keeps the warning even when it looks false: a seed or
+    // negative prompt cleared after generation leaves no trace in the take,
+    // so a running/error/missing-take save must not drop a true warning.
+    for (const patch of [
+      { status: 'running' as const },
+      { status: 'error' as const, errorMessage: 'lookup failed' },
+    ]) {
+      assert.partialDeepStrictEqual(retainOrderState(
+        { ...undo, data: { ...undo.data, ...patch } }, previous, true).data, warning);
+    }
+    const appended = { ...previous, takeHistory: [t1, take('t2')] };
+    assert.partialDeepStrictEqual(retainOrderState(undo, appended, true).data, warning);
+    // A fingerprint-proven warning clears even for configured inputs, and a
+    // fingerprint mismatch vetoes the shortcut (a cleared seed leaves no
+    // trace in the take fields, so the warning only looks false).
+    const proofContext = (verdict: boolean) => ({
+      previousNodes: [undo], incomingNodes: [undo], previousEdges: [],
+      falseWarningProofs: new Map([['n1', verdict]]),
+    });
+    assert.equal(retainOrderState(
+      { ...undo, data: { ...undo.data, seed: 7 } }, seeded, true, false, proofContext(true)).data.stale, false);
+    assert.partialDeepStrictEqual(retainOrderState(
+      undo, previous, true, false, proofContext(false)).data, warning);
+    // Warning-clearing saves with unchanged inputs are fingerprint
+    // candidates; lookup evidence and missing fingerprints are not.
+    const fingerprinted = { ...seeded, takeHistory: [{ ...t1, inputFingerprint: 'fp' }] };
+    const candidateContext = { previousNodes: [undo], incomingNodes: [undo], previousEdges: [] };
+    assert.equal(falseWarningProofCandidate(
+      { ...undo, data: { ...undo.data, seed: 7, takeHistory: fingerprinted.takeHistory } },
+      fingerprinted, true, false, candidateContext), true);
+    assert.equal(falseWarningProofCandidate(undo, previous, true, false, candidateContext), false);
+    assert.equal(falseWarningProofCandidate(
+      { ...undo, data: { ...undo.data, seed: 7, status: 'running' as const,
+        takeHistory: fingerprinted.takeHistory } },
+      fingerprinted, true, false, candidateContext), false);
   });
 
   test(`retainOrderState lets a legacy ${type} Undo of upstream or edge edits clear the warning`, () => {

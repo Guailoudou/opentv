@@ -132,8 +132,11 @@ export function canvasPersistence({
         const root = scope && projects.find(project => project.id === activeProjectId)?.rootDir;
         try {
           if (scope && root && doc.projectId === activeProjectId && doc.id === activeCanvasId) {
+            // A pending Undo/Redo intent covers the combined draft: an edit
+            // coalesced into the same save (e.g. a label change before the
+            // queue drains) must not drop it, matching the queued write.
             retireDraft = persist(doc, [scope, root, activeProjectId, activeCanvasId, draftWriter()],
-              historyRestore || historyRestores.get(key) === doc);
+              historyRestore || historyRestores.has(key));
           } else warnDraft();
         } catch {
           // Insecure contexts may lack crypto.randomUUID. The ordinary save

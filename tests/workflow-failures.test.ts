@@ -189,7 +189,7 @@ test('late running saves retain the server charge decision after the job expires
   const incoming = structuredClone(current.nodes);
   incoming[0].data.status = 'running';
   incoming[0].data.batchWarning = 2;
-  const [merged] = executor.mergeClientCanvasNodes(current, incoming);
+  const [merged] = await executor.mergeClientCanvasNodes(current, incoming);
   assert.equal(merged.data.status, 'error');
   assert.equal(merged.data.batchWarning, 0);
 });

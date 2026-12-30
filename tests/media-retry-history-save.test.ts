@@ -28,15 +28,15 @@ for (const kind of ['image', 'video'] as const) for (const complete of [true, fa
     assert.partialDeepStrictEqual(original.nodes[0].data, warning);
     const lookup = structuredClone(original.nodes);
     Object.assign(lookup[0].data, cleared, { status: 'running', prompt: 'unrelated edit' });
-    assert.partialDeepStrictEqual(f.reopen().mergeClientCanvasNodes(original, lookup)[0].data, warning);
+    assert.partialDeepStrictEqual((await f.reopen().mergeClientCanvasNodes(original, lookup))[0].data, warning);
     // A legacy save can match the selected prompt without undoing the upstream change.
     const reverted = structuredClone(original.nodes);
     Object.assign(reverted[0].data, cleared, { status: 'error', errorMessage: 'lookup failed',
       prompt: before.takeHistory!.at(before.activeTakeIndex ?? -1)!.prompt });
     const changed = structuredClone(original);
     changed.nodes[0].data.prompt = 'changed';
-    assert.partialDeepStrictEqual(f.reopen().mergeClientCanvasNodes(changed, reverted)[0].data, warning);
-    assert.equal(f.reopen().mergeClientCanvasNodes(changed, reverted, true)[0].data.stale, false);
+    assert.partialDeepStrictEqual((await f.reopen().mergeClientCanvasNodes(changed, reverted))[0].data, warning);
+    assert.equal((await f.reopen().mergeClientCanvasNodes(changed, reverted, true))[0].data.stale, false);
 
     const { useAppStore, canvasSaves } = await loadCanvasStore(t);
     useAppStore.setState({
@@ -98,13 +98,13 @@ for (const kind of ['image', 'video'] as const) for (const complete of [true, fa
     assert.deepEqual(f.keys(), keys);
     const incoming = structuredClone(latest.nodes);
     Object.assign(incoming[0].data, old);
-    assert.equal(f.reopen().mergeClientCanvasNodes(latest, incoming)[0].data.status, before.status);
+    assert.equal((await f.reopen().mergeClientCanvasNodes(latest, incoming))[0].data.status, before.status);
     const off = new WorkflowExecutor(new ProjectStore(f.root, {}, {}), createWorkflowProviderAdapter(studio.providers));
-    assert.equal(off.mergeClientCanvasNodes(latest, incoming)[0].data.status, old.status);
+    assert.equal((await off.mergeClientCanvasNodes(latest, incoming))[0].data.status, old.status);
     // A different selection is an actual undo, not a status-only write.
     const first = before.takeHistory![0];
     Object.assign(incoming[0].data, { activeTakeIndex: 0, outputAssets: first.outputAssets });
-    assert.equal(f.reopen().mergeClientCanvasNodes(latest, incoming)[0].data.status, old.status);
+    assert.equal((await f.reopen().mergeClientCanvasNodes(latest, incoming))[0].data.status, old.status);
 
     if (complete) {
       const run = await f.submit();
@@ -128,6 +128,9 @@ for (const kind of ['image', 'video'] as const) {
     ['old editor upstream text', true, 'original', 'text', 'legacy'],
     ['interrupted prompt', false, 'original', 'prompt', 'draft'],
     ['old editor warning-only', false, 'original', 'warningOnly', 'legacy'],
+    ['old editor connected warning-only', true, 'original', 'warningOnly', 'legacy'],
+    ['old editor seeded warning-only', false, 'original', 'warningOnlySeeded', 'legacy'],
+    ['old editor negative warning-only', false, 'original', 'warningOnlyNegative', 'legacy'],
     ['interrupted warning-only', false, 'original', 'warningOnly', 'draft'],
     ['prompt', false, 'original', 'prompt'],
     ['seed', false, 'original', 'seed'],
@@ -149,6 +152,14 @@ for (const kind of ['image', 'video'] as const) {
       nodes.push({ id: 'text', type: 'text', position: { x: 0, y: 0 },
         data: { nodeType: 'text', label: 'Source', status: 'idle', prompt: 'upstream' } });
       await f.store.updateCanvas(projectId, canvasId, { nodes, edges: [{ id: 'link', source: 'text', target: nodeId }] });
+    }
+    if (edit === 'warningOnlySeeded' || edit === 'warningOnlyNegative') {
+      // Configured before generation, so the take was produced with it and
+      // only the fingerprint can vouch for it after a warning-only Undo.
+      const { nodes } = await read();
+      if (edit === 'warningOnlySeeded') nodes[0].data.seed = 7;
+      else nodes[0].data.negativePrompt = 'blurry';
+      await f.store.updateCanvas(projectId, canvasId, { nodes });
     }
     const generated = await f.submit();
     assert.equal(generated.status, 200, await generated.text());
@@ -195,7 +206,7 @@ for (const kind of ['image', 'video'] as const) {
     let edited = await read();
     assert.partialDeepStrictEqual(edited.nodes[target].data, patch);
     assert.equal(edited.nodes[0].data.stale, true);
-    if (edit === 'warningOnly') {
+    if (edit.startsWith('warningOnly')) {
       // Optimize, then revert to the generated prompt without a history
       // entry: the saved inputs match the take again, only the warning is
       // left, and Undo restores the pre-optimize snapshot.
@@ -239,7 +250,7 @@ for (const kind of ['image', 'video'] as const) {
     // Redoing a warning-only Undo restores the warning on the reverted
     // prompt; other scenarios redo the edit itself.
     assert.partialDeepStrictEqual(redone.nodes[target].data,
-      edit === 'warningOnly' ? { prompt: 'original' } : patch);
+      edit.startsWith('warningOnly') ? { prompt: 'original' } : patch);
     assert.partialDeepStrictEqual(redone.nodes[0].data, { stale: true,
       staleReason: edited.nodes[0].data.staleReason, staleSince: edited.nodes[0].data.staleSince });
     assert.equal(f.keys().length, 1);
@@ -248,11 +259,133 @@ for (const kind of ['image', 'video'] as const) {
     await state.saveActiveCanvas(true);
     assert.deepEqual(saves, [
       undefined,
-      ...(edit === 'warningOnly' ? [undefined] : []),
+      ...(edit.startsWith('warningOnly') ? [undefined] : []),
       legacy ? undefined : true,
       legacy ? undefined : true,
       undefined,
     ]);
+  });
+}
+
+for (const kind of ['image', 'video'] as const) {
+  test(kind + ' interrupted Undo coalesced with a label edit keeps its history intent in the combined draft', async t => {
+    const f = await setup(t, kind, 1);
+    const [projectId, canvasId, nodeId] = f.args;
+    const url = f.url.split('/nodes/')[0];
+    const read = () => f.store.getCanvas(projectId, canvasId);
+    const { nodes } = await read();
+    nodes[0].data.seed = 7;
+    nodes.push({ id: 'text', type: 'text', position: { x: 0, y: 0 },
+      data: { nodeType: 'text', label: 'Source', status: 'idle', prompt: 'upstream' } });
+    await f.store.updateCanvas(projectId, canvasId, { nodes, edges: [{ id: 'link', source: 'text', target: nodeId }] });
+    const generated = await f.submit();
+    assert.equal(generated.status, 200, await generated.text());
+    const original = await read();
+    assert.equal(f.keys().length, 1);
+
+    const { useAppStore, canvasSaves, server } = await loadCanvasStore(t);
+    const { decodeDraft } = await server.ssrLoadModule('/src/store/canvasDrafts.ts');
+    // Desktop draft bridge capturing every payload the renderer persists.
+    const drafts: Array<{ key: string[]; payload: string }> = [];
+    (globalThis.window as unknown as Record<string, unknown>).__OPENTV_DESKTOP__ = {
+      canvasDrafts: async ({ action, key, payload }: { action: string; key: string[]; payload?: string }) => {
+        if (action === 'put' && payload) drafts.push({ key, payload });
+        return {};
+      },
+    };
+    const headers = { 'content-type': 'application/json' };
+    const send = globalThis.fetch;
+    const saves: unknown[] = [];
+    let failSaves = false;
+    t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+      if (input !== url) return send(input, init);
+      if (failSaves) return new Response('interrupted', { status: 500 });
+      const result = await f.app.request(url, init);
+      assert.equal(result.status, 200);
+      saves.push(JSON.parse(String(init?.body)).historyRestore);
+      return result;
+    });
+    const key = projectId + ':' + canvasId;
+    useAppStore.setState({
+      activeProjectId: projectId, activeCanvasId: canvasId, canvases: { [key]: original },
+      accountStatus: { signedIn: false }, projects: [f.project], pushToast: () => {},
+      runWorkflow: async (scope: { nodeIds: string[] }) => {
+        const result = await f.app.request(url + '/run?wait=1', { method: 'POST', headers, body: JSON.stringify(scope) });
+        assert.equal(result.status, 200, await result.text());
+      },
+    });
+    const state = useAppStore.getState();
+    // Optimize, then revert without a history entry: only the warning is
+    // left, on a connected, seeded node the take fields cannot vouch for.
+    state.updateNode(nodeId, { prompt: 'changed' }, true, true);
+    assert.ok(await canvasSaves.flushAll());
+    state.updateNode(nodeId, { prompt: 'original' }, true, false);
+    assert.ok(await canvasSaves.flushAll());
+    const edited = await read();
+    assert.equal(edited.nodes[0].data.stale, true);
+
+    // Undo, then edit the label before the save queue drains, and interrupt
+    // the save: the combined draft is all a fresh session recovers.
+    failSaves = true;
+    drafts.length = 0;
+    state.undo();
+    state.updateNode(nodeId, { label: 'Renamed' });
+    await t.waitFor(() => assert.ok(drafts.some(draft => draft.payload.includes('Renamed'))), { timeout: 5000 });
+    const combined = drafts.filter(draft => draft.payload.includes('Renamed')).at(-1)!;
+    const draft = decodeDraft(combined.key, combined.payload);
+    assert.equal(draft.historyRestore, true);
+    assert.equal(draft.canvas.nodes[0].data.label, 'Renamed');
+    // Abandon the interrupted queue; recovery must rely on the draft alone.
+    await canvasSaves.canLeave(() => true);
+    failSaves = false;
+    saves.length = 0;
+    useAppStore.setState({ canvases: { [key]: edited } });
+    assert.ok(state.restoreCanvasDraft(combined.key, draft, edited));
+    assert.ok(await canvasSaves.flushAll());
+    const restored = await read();
+    assert.deepEqual(saves, [true]);
+    assert.equal(restored.nodes[0].data.label, 'Renamed');
+    assert.deepEqual(
+      { stale: restored.nodes[0].data.stale, takes: restored.nodes[0].data.takeHistory?.length },
+      { stale: false, takes: 1 });
+    useAppStore.setState({ canvases: { [key]: restored } });
+    await state.runStaleNodes();
+    assert.equal(f.keys().length, 1);
+    assert.equal((await read()).nodes[0].data.takeHistory?.length, 1);
+  });
+}
+
+for (const kind of ['image', 'video'] as const) {
+  test(kind + ' unchanged lookup cannot clear the warning after a configured setting is cleared', async t => {
+    const f = await setup(t, kind, 1);
+    const [projectId, canvasId] = f.args;
+    const url = f.url.split('/nodes/')[0];
+    const read = () => f.store.getCanvas(projectId, canvasId);
+    const { nodes } = await read();
+    nodes[0].data.seed = 7;
+    nodes[0].data.negativePrompt = 'blurry';
+    await f.store.updateCanvas(projectId, canvasId, { nodes });
+    const generated = await f.submit();
+    assert.equal(generated.status, 200, await generated.text());
+    const original = await read();
+    assert.equal(original.nodes[0].data.takeHistory?.length, 1);
+    const warning = { stale: true, staleReason: 'Parameters changed', staleSince: '2026-01-01T00:00:00.000Z' };
+    // Clearing both settings is a real edit whose warning must survive an
+    // older client's unchanged lookup, even though the take fields alone
+    // can no longer tell the settings were ever set.
+    const cleared = structuredClone(original.nodes);
+    delete cleared[0].data.seed;
+    delete cleared[0].data.negativePrompt;
+    Object.assign(cleared[0].data, warning);
+    await f.store.updateCanvas(projectId, canvasId, { nodes: cleared });
+    const edited = await read();
+    const lookup = structuredClone(edited.nodes);
+    Object.assign(lookup[0].data, { stale: false, staleReason: undefined, staleSince: undefined });
+    const saved = await f.app.request(url, { method: 'PUT', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ expectedRevision: edited.revision, nodes: lookup, edges: edited.edges }) });
+    assert.equal(saved.status, 200, await saved.text());
+    assert.partialDeepStrictEqual((await read()).nodes[0].data, warning);
+    assert.equal(f.keys().length, 1);
   });
 }
 

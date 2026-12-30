@@ -4,7 +4,7 @@ import { expiredVideoSubmission } from '../../shared/video-order-inputs.ts';
 import { refreshVideoRetry, restoreOrderFailure } from './restore-order-failure.ts';
 import { CanvasTransitionLedger, computeProtectedNodeIds, type CanvasTransitionKind } from './canvas-transitions.ts';
 import { recoveryWarning, nodeFailure, VideoOrderConfirmationError } from './failure-summary.ts';
-import { classifyNodeStatusPatch, finishUnstartedJob, retainOrderState, settledIdleStatus, staleErrorUpdates } from './node-status.ts';
+import { classifyNodeStatusPatch, finishUnstartedJob, retainOrderState, settledIdleStatus, staleErrorUpdates, type CanvasSaveContext } from './node-status.ts';
 import { inputImageMessage, inputImageCode } from '../../shared/content-policy.ts';
 import { imageInputSnapshot, sameImageInputs } from '../../shared/rejected-image.ts';
 import type { ReferenceReview } from '../../shared/video-references.ts';
@@ -20,7 +20,7 @@ import { localizeTemplateInputs } from './template-inputs.ts';
 import { isOpenDesignVideoTake } from '../../shared/video-take.ts';
 import { BRAND } from '../../shared/brand.ts';
 import { resolveInputAsset, unresolvedInputReason, type ProjectAccess } from '../projects/source-access.ts';
-import { captureRunInputs, fingerprint as reviewFingerprint, prepareTakeHistory } from './run-review.ts';
+import { captureRunInputs, fingerprint as reviewFingerprint, prepareTakeHistory, proveFalseWarnings } from './run-review.ts';
 import type { RunChoice } from '../../shared/run-review.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -568,8 +568,8 @@ export class WorkflowExecutor {
     return this.activeNodeJobs.has(this.nodeExecutionKey(projectId, canvasId, nodeId));
   }
 
-  mergeClientCanvasNodes(existing: CanvasDocument, incomingNodes: CanvasNode[], historyRestore = false, incomingEdges?: CanvasEdge[]): CanvasNode[] {
-    const existingById = new Map(existing.nodes.map((n) => [n.id, n])); const context = { previousNodes: existing.nodes, incomingNodes, previousEdges: existing.edges, incomingEdges };
+  async mergeClientCanvasNodes(existing: CanvasDocument, incomingNodes: CanvasNode[], historyRestore = false, incomingEdges?: CanvasEdge[]): Promise<CanvasNode[]> {
+    const existingById = new Map(existing.nodes.map((n) => [n.id, n])); const context: CanvasSaveContext = { previousNodes: existing.nodes, incomingNodes, previousEdges: existing.edges, incomingEdges, falseWarningProofs: await proveFalseWarnings(this.store, existing, incomingNodes, historyRestore, incomingEdges, existingById) };
     return incomingNodes.map((incoming) => {
       const prev = existingById.get(incoming.id);
       if (!prev) return incoming;
