@@ -93,6 +93,34 @@ for (const type of ['image', 'video'] as const) {
     assert.equal(retainOrderState(lookup, previous, true, true).data.stale, false);
   });
 
+  test(`retainOrderState lets a warning-only legacy ${type} Undo clear a false warning`, () => {
+    const t1 = { ...take('t1'), prompt: 'original', aspectRatio: '16:9' as const };
+    const warning = { stale: true, staleReason: 'Parameters changed', staleSince: '2026-01-01T00:00:00.000Z' };
+    // Optimize then revert: inputs match the take again, only the warning
+    // remains, and the Undo save is identical to an unchanged lookup.
+    const previous = {
+      label: 'Media', nodeType: type, status: 'completed' as const, lastJobId: 'job-1',
+      prompt: 'original', aspectRatio: '16:9' as const, activeTakeIndex: 0,
+      outputAssets: t1.outputAssets, takeHistory: [t1], ...warning,
+    };
+    const undo: CanvasNode = {
+      id: 'n1', type, position: { x: 0, y: 0 },
+      data: { ...previous, stale: false, staleReason: undefined, staleSince: undefined },
+    };
+    assert.equal(retainOrderState(undo, previous, true).data.stale, false);
+    // A genuine edit the take can vouch against keeps its warning.
+    const edited = { ...previous, aspectRatio: '9:16' as const };
+    assert.partialDeepStrictEqual(retainOrderState(
+      { ...undo, data: { ...undo.data, aspectRatio: '9:16' as const } }, edited, true).data, warning);
+    // Inputs the take does not record cannot prove the warning false.
+    const seeded = { ...previous, seed: 7 };
+    assert.partialDeepStrictEqual(retainOrderState(
+      { ...undo, data: { ...undo.data, seed: 7 } }, seeded, true).data, warning);
+    // Upstream warnings are never cleared by this shortcut.
+    const upstream = { ...previous, staleReason: 'Upstream "Source" updated' };
+    assert.equal(retainOrderState(undo, upstream, true).data.stale, true);
+  });
+
   test(`retainOrderState lets a legacy ${type} Undo of upstream or edge edits clear the warning`, () => {
     const t1 = take('t1');
     const warning = { stale: true, staleReason: 'upstream changed', staleSince: '2026-01-01T00:00:00.000Z' };

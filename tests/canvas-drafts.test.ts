@@ -41,6 +41,10 @@ test('draft limits prioritize current content and nearest undo/redo, and reject 
   assert.equal(draft.future[0].edges[0].id, '0');
   assert.ok(draft.past.length < 50);
   assert.deepEqual(draft.canvas, doc);
+  // Undo/Redo intent survives the draft round trip; damaged values reject.
+  assert.equal(decodeDraft(key, encodeDraft(doc, [], [], undefined, true)).historyRestore, true);
+  assert.equal(decodeDraft(key, payload).historyRestore, undefined);
+  assert.equal(decodeDraft(key, encodeDraft(doc, [], [], undefined, true).replace('true', '"yes"')), undefined);
   assert.equal(decodeDraft(key, 'broken'), undefined);
   assert.equal(decodeDraft(key, payload.replace('"film"', '"other"')), undefined);
   assert.equal(decodeDraft(key, payload.replace('"nodes":[]', '"nodes":[null]')), undefined);

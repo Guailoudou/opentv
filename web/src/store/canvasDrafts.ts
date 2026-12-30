@@ -21,7 +21,7 @@ const snapshots = new WeakMap<CanvasHistorySnapshot, string>();
 
 // History snapshots are immutable. Avoid serializing the same large graph
 // on every keystroke. Prefer the current document over its base and history.
-export function encodeDraft(canvas: CanvasDocument, past: CanvasHistorySnapshot[], future: CanvasHistorySnapshot[], base?: CanvasDocument) {
+export function encodeDraft(canvas: CanvasDocument, past: CanvasHistorySnapshot[], future: CanvasHistorySnapshot[], base?: CanvasDocument, historyRestore?: boolean) {
   const doc = JSON.stringify(canvas);
   let remaining = maxBytes - new Blob([doc]).size - 64;
   if (remaining < 0) return;
@@ -46,7 +46,8 @@ export function encodeDraft(canvas: CanvasDocument, past: CanvasHistorySnapshot[
   }
   const undo = recent(past.slice(-historyDepth).reverse()).reverse();
   const redo = recent(future.slice(0, historyDepth));
-  return '{"canvas":' + doc + before + ',"past":[' + undo.join(',') + '],"future":[' + redo.join(',') + ']}';
+  return '{"canvas":' + doc + before + ',"past":[' + undo.join(',') + '],"future":[' + redo.join(',') + ']' +
+    (historyRestore ? ',"historyRestore":true}' : '}');
 }
 
 export function recoveryHistory(current: CanvasDocument, recoveryBase: CanvasDocument) {
@@ -359,7 +360,7 @@ async function drainDraft(key: DraftKey, pending: PendingDraft, warn: () => void
       const draft = pending.latest;
       pending.latest = undefined;
       try {
-        const payload = encodeDraft(draft.canvas, draft.past, draft.future, draft.base);
+        const payload = encodeDraft(draft.canvas, draft.past, draft.future, draft.base, draft.historyRestore);
         if (!payload) {
           warn();
           continue;

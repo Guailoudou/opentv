@@ -569,11 +569,11 @@ export class WorkflowExecutor {
   }
 
   mergeClientCanvasNodes(existing: CanvasDocument, incomingNodes: CanvasNode[], historyRestore = false, incomingEdges?: CanvasEdge[]): CanvasNode[] {
-    const existingById = new Map(existing.nodes.map((n) => [n.id, n]));
+    const existingById = new Map(existing.nodes.map((n) => [n.id, n])); const context = { previousNodes: existing.nodes, incomingNodes, previousEdges: existing.edges, incomingEdges };
     return incomingNodes.map((incoming) => {
       const prev = existingById.get(incoming.id);
       if (!prev) return incoming;
-      incoming = retainOrderState(incoming, prev.data, this.store.mediaBatches, historyRestore, { previousNodes: existing.nodes, incomingNodes, previousEdges: existing.edges, incomingEdges });
+      incoming = retainOrderState(incoming, prev.data, this.store.mediaBatches, historyRestore, context);
       if (prev.data.rejectedImage) incoming = { ...incoming, data: { ...incoming.data, rejectedImage: prev.data.rejectedImage } };
       const incomingClaimsActive =
         incoming.data.status === 'running' || incoming.data.status === 'queued';

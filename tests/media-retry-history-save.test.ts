@@ -127,6 +127,8 @@ for (const kind of ['image', 'video'] as const) {
     ['old editor negative prompt', false, 'original', 'negativePrompt', 'legacy'],
     ['old editor upstream text', true, 'original', 'text', 'legacy'],
     ['interrupted prompt', false, 'original', 'prompt', 'draft'],
+    ['old editor warning-only', false, 'original', 'warningOnly', 'legacy'],
+    ['interrupted warning-only', false, 'original', 'warningOnly', 'draft'],
     ['prompt', false, 'original', 'prompt'],
     ['seed', false, 'original', 'seed'],
     ['connected prompt', true, 'original', 'prompt'],
@@ -190,9 +192,19 @@ for (const kind of ['image', 'video'] as const) {
       : { prompt: 'changed' };
     state.updateNode(original.nodes[target].id, patch, true, true);
     assert.ok(await canvasSaves.flushAll());
-    const edited = await read();
+    let edited = await read();
     assert.partialDeepStrictEqual(edited.nodes[target].data, patch);
     assert.equal(edited.nodes[0].data.stale, true);
+    if (edit === 'warningOnly') {
+      // Optimize, then revert to the generated prompt without a history
+      // entry: the saved inputs match the take again, only the warning is
+      // left, and Undo restores the pre-optimize snapshot.
+      state.updateNode(nodeId, { prompt: 'original' }, true, false);
+      assert.ok(await canvasSaves.flushAll());
+      edited = await read();
+      assert.equal(edited.nodes[0].data.prompt, 'original');
+      assert.equal(edited.nodes[0].data.stale, true);
+    }
     if (client === 'draft') {
       // Reopen after Undo updated the local graph but before its PUT.
       const { encodeDraft, decodeDraft } = await server.ssrLoadModule('/src/store/canvasDrafts.ts');
@@ -200,7 +212,7 @@ for (const kind of ['image', 'video'] as const) {
       useAppStore.setState({ saveCanvas: async () => {} });
       state.undo();
       const { historyPast, historyFuture } = useAppStore.getState();
-      const payload = encodeDraft(state.getActiveCanvas(), historyPast[key], historyFuture[key], edited);
+      const payload = encodeDraft(state.getActiveCanvas(), historyPast[key], historyFuture[key], edited, true);
       useAppStore.setState({
         saveCanvas: state.saveCanvas, accountStatus: { signedIn: false }, projects: [f.project], canvases: { [key]: edited },
       });
@@ -224,14 +236,23 @@ for (const kind of ['image', 'video'] as const) {
     state.redo();
     assert.ok(await canvasSaves.flushAll());
     const redone = await read();
-    assert.partialDeepStrictEqual(redone.nodes[target].data, patch);
+    // Redoing a warning-only Undo restores the warning on the reverted
+    // prompt; other scenarios redo the edit itself.
+    assert.partialDeepStrictEqual(redone.nodes[target].data,
+      edit === 'warningOnly' ? { prompt: 'original' } : patch);
     assert.partialDeepStrictEqual(redone.nodes[0].data, { stale: true,
       staleReason: edited.nodes[0].data.staleReason, staleSince: edited.nodes[0].data.staleSince });
     assert.equal(f.keys().length, 1);
     assert.equal(redone.nodes[0].data.takeHistory?.length, 1);
     assert.ok(!('historyRestore' in restored) && !('historyRestore' in redone));
     await state.saveActiveCanvas(true);
-    assert.deepEqual(saves, [undefined, client ? undefined : true, legacy ? undefined : true, undefined]);
+    assert.deepEqual(saves, [
+      undefined,
+      ...(edit === 'warningOnly' ? [undefined] : []),
+      legacy ? undefined : true,
+      legacy ? undefined : true,
+      undefined,
+    ]);
   });
 }
 

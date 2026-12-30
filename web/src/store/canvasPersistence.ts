@@ -58,13 +58,16 @@ export function canvasPersistence({
     });
   }
 
-  function persist(doc: CanvasDocument, slot: DraftKey) {
+  function persist(doc: CanvasDocument, slot: DraftKey, historyRestore?: boolean) {
     slots.set(doc, slot);
     const state = get();
     const key = canvasKey(doc.projectId, doc.id);
     return captureDraft(slot, {
       canvas: doc, base: unacknowledged.has(key) ? undefined : canvasBase(doc),
       past: state.historyPast[key] ?? [], future: state.historyFuture[key] ?? [],
+      // An interrupted Undo/Redo must still save as a history restore after
+      // draft recovery, or the server cannot tell it from a lookup save.
+      ...(historyRestore && { historyRestore }),
     }, warnDraft);
   }
 
@@ -74,7 +77,7 @@ export function canvasPersistence({
     // Advance its durable base too, keeping the enqueue-time account.
     if (mounted) return;
     const slot = slots.get(current);
-    if (slot) persist(next, slot);
+    if (slot) persist(next, slot, historyRestores.has(canvasKey(current.projectId, current.id)));
   }
 
   return {
@@ -99,7 +102,11 @@ export function canvasPersistence({
         canUndo: past.length > 0, canRedo: future.length > 0,
         groupSelection: false, selectedNodeIds: [], selectedNodeId: null, selectedEdgeIds: [],
       });
-      void get().saveActiveCanvas();
+      // Only an unreconciled draft (same revision) keeps its Undo/Redo
+      // intent; a reconciled merge must not clear warnings other editors
+      // raised in the meantime.
+      void get().saveCanvas(expected.projectId, expected.id, false,
+        draft.historyRestore && draft.canvas.revision === expected.revision);
       return true;
     },
 
@@ -125,7 +132,8 @@ export function canvasPersistence({
         const root = scope && projects.find(project => project.id === activeProjectId)?.rootDir;
         try {
           if (scope && root && doc.projectId === activeProjectId && doc.id === activeCanvasId) {
-            retireDraft = persist(doc, [scope, root, activeProjectId, activeCanvasId, draftWriter()]);
+            retireDraft = persist(doc, [scope, root, activeProjectId, activeCanvasId, draftWriter()],
+              historyRestore || historyRestores.get(key) === doc);
           } else warnDraft();
         } catch {
           // Insecure contexts may lack crypto.randomUUID. The ordinary save

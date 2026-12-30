@@ -57,6 +57,40 @@ export interface CanvasSaveContext {
   incomingEdges?: CanvasEdge[];
 }
 
+interface SaveIndexes {
+  previousById: Map<string, CanvasNode>;
+  incomingById: Map<string, CanvasNode>;
+  /** target id -> source ids, over previous and incoming edges combined. */
+  sourcesByTarget: Map<string, Set<string>>;
+  relevantEdges: (edges: CanvasEdge[], targets: Set<string>) => string[];
+}
+
+// One merge pass shares a context across nodes; build its indexes once
+// instead of rescanning every node and edge for each settled media node.
+const saveIndexes = new WeakMap<CanvasSaveContext, SaveIndexes>();
+
+function indexesFor(context: CanvasSaveContext): SaveIndexes {
+  let indexes = saveIndexes.get(context);
+  if (indexes) return indexes;
+  const sourcesByTarget = new Map<string, Set<string>>();
+  for (const edge of [...context.previousEdges, ...(context.incomingEdges ?? [])]) {
+    const sources = sourcesByTarget.get(edge.target) ?? new Set<string>();
+    sources.add(edge.source);
+    sourcesByTarget.set(edge.target, sources);
+  }
+  indexes = {
+    previousById: new Map(context.previousNodes.map(node => [node.id, node])),
+    incomingById: new Map(context.incomingNodes.map(node => [node.id, node])),
+    sourcesByTarget,
+    relevantEdges: (edges, targets) => edges
+      .filter(edge => targets.has(edge.target))
+      .map(edge => [edge.source, edge.target, edge.sourceHandle ?? '', edge.targetHandle ?? ''].join('\0'))
+      .sort(),
+  };
+  saveIndexes.set(context, indexes);
+  return indexes;
+}
+
 /**
  * True when nothing that feeds this node's generation changed in the save:
  * its own generation inputs, every connected upstream node's inputs and
@@ -65,32 +99,26 @@ export interface CanvasSaveContext {
  * one of these, while an older client's unchanged lookup changes none.
  */
 function upstreamInputsUnchanged(nodeId: string, context: CanvasSaveContext): boolean {
-  const previousEdges = context.previousEdges;
-  const incomingEdges = context.incomingEdges ?? previousEdges;
+  const { previousById, incomingById, sourcesByTarget, relevantEdges } = indexesFor(context);
   const ancestors = new Set<string>();
   const queue = [nodeId];
   const seen = new Set(queue);
   while (queue.length > 0) {
     const current = queue.pop()!;
-    for (const edge of [...previousEdges, ...incomingEdges]) {
-      if (edge.target === current && !seen.has(edge.source)) {
-        seen.add(edge.source);
-        ancestors.add(edge.source);
-        queue.push(edge.source);
+    for (const source of sourcesByTarget.get(current) ?? []) {
+      if (!seen.has(source)) {
+        seen.add(source);
+        ancestors.add(source);
+        queue.push(source);
       }
     }
   }
   if (context.incomingEdges) {
-    const relevant = (edges: CanvasEdge[]) => edges
-      .filter(edge => edge.target === nodeId || ancestors.has(edge.target))
-      .map(edge => [edge.source, edge.target, edge.sourceHandle ?? '', edge.targetHandle ?? ''].join('\0'))
-      .sort();
-    const before = relevant(previousEdges);
-    const after = relevant(incomingEdges);
+    const targets = new Set([nodeId, ...ancestors]);
+    const before = relevantEdges(context.previousEdges, targets);
+    const after = relevantEdges(context.incomingEdges, targets);
     if (before.length !== after.length || before.some((edge, index) => edge !== after[index])) return false;
   }
-  const previousById = new Map(context.previousNodes.map(node => [node.id, node]));
-  const incomingById = new Map(context.incomingNodes.map(node => [node.id, node]));
   for (const id of ancestors) {
     const previous = previousById.get(id);
     const incoming = incomingById.get(id);
@@ -105,6 +133,57 @@ function upstreamInputsUnchanged(nodeId: string, context: CanvasSaveContext): bo
     if (!generationInputsEqual(previous.data, incoming.data, true)) return false;
   }
   return true;
+}
+
+// Self-edit warnings from the web store (both locales; the zh copy is
+// built from code points to keep source literals CJK-free). Upstream
+// warnings name the source node and are never cleared by this shortcut.
+const SELF_STALE_REASONS = new Set([
+  'Parameters changed',
+  String.fromCharCode(0x53c2, 0x6570, 0x5df2, 0x4fee, 0x6539),
+]);
+
+// Generation inputs a take does not record. A warning-only Undo (optimize a
+// prompt, revert it, then Undo) and an unchanged older-client lookup send
+// byte-identical saves, so the only distinguishing evidence is the selected
+// take itself: when it proves the current inputs are the ones that produced
+// it, the warning is already false and clearing it spends nothing. Inputs
+// the take cannot vouch for must be unset, and any connected upstream node
+// (whose text is folded into the take prompt) disqualifies the shortcut.
+const UNRECORDED_GENERATION_KEYS: ReadonlyArray<keyof CanvasNodeData> = [
+  'negativePrompt', 'dialogueText', 'speakerVoice', 'generateAudio', 'seed',
+  'presets', 'inputAssets', 'imageMask', 'imageExpand', 'referenceLinks',
+  'scriptShots', 'videoUpscaleUrl', 'outputText',
+];
+
+function warningAlreadyFalse(
+  incoming: CanvasNode,
+  previous: CanvasNodeData,
+  context?: CanvasSaveContext,
+): boolean {
+  if (!previous.staleReason || !SELF_STALE_REASONS.has(previous.staleReason)) return false;
+  if (context && (indexesFor(context).sourcesByTarget.get(incoming.id)?.size ?? 0) > 0) return false;
+  const take = previous.takeHistory?.at(previous.activeTakeIndex ?? -1);
+  if (!take || (previous.prompt?.trim() ?? '') !== take.prompt.trim()) return false;
+  // Settings the take recorded (resolved values, so an unset node field is
+  // not a mismatch): an explicit node value that differs is a real edit
+  // whose warning must survive. Model/provider are excluded because the
+  // take records the resolved model, not the node's alias.
+  const recorded: Array<[unknown, unknown]> = [
+    [previous.mode, take.mode],
+    [previous.outscale, take.outscale],
+    [previous.aspectRatio, take.aspectRatio],
+    [previous.resolution, take.resolution],
+    [previous.durationSec, take.durationSec],
+    [previous.voiceId, take.voiceId],
+  ];
+  if (recorded.some(([nodeValue, takeValue]) =>
+    nodeValue !== undefined && takeValue !== undefined && nodeValue !== takeValue)) return false;
+  return UNRECORDED_GENERATION_KEYS.every(key => {
+    const value = previous[key];
+    return value === undefined || value === false || value === '' ||
+      (Array.isArray(value) && value.length === 0);
+  });
 }
 
 export function retainOrderState(
@@ -133,12 +212,17 @@ export function retainOrderState(
     // update, predates its delivery, or leaves every generation input --
     // the node's own settings, its upstream nodes and their edges --
     // untouched, so an older client's unchanged lookup cannot drop it while
-    // an Undo of any of those edits still clears it.
-    const lookup = data.status !== status || data.errorMessage !== errorMessage || data.errorCode !== errorCode || restored ||
+    // an Undo of any of those edits still clears it. Only a save that is
+    // actually clearing a warning pays for the upstream comparison, so
+    // position-only saves on large canvases skip ancestor traversal.
+    const clearing = previous.stale && !data.stale && !historyRestore &&
+      !warningAlreadyFalse(incoming, previous, context);
+    const lookup = clearing && (data.status !== status || data.errorMessage !== errorMessage ||
+      data.errorCode !== errorCode || restored ||
       (generationInputsEqual(previous, data, false) &&
-        (!context || upstreamInputsUnchanged(incoming.id, context)));
+        (!context || upstreamInputsUnchanged(incoming.id, context))));
     return { ...incoming, data: { ...data, status, errorMessage, errorCode, batchWarning, videoOrderCheck,
-      ...(previous.stale && !data.stale && !historyRestore && lookup && {
+      ...(lookup && {
         stale: true, staleReason: previous.staleReason, staleSince: previous.staleSince,
       }),
       ...restored } };

@@ -39,6 +39,8 @@ export interface CanvasDraft {
   base?: CanvasDocument;
   past: CanvasHistorySnapshot[];
   future: CanvasHistorySnapshot[];
+  /** The captured canvas is an Undo/Redo restore whose save was interrupted. */
+  historyRestore?: boolean;
 }
 
 export function draftMatches(key: DraftKey, scope: string | undefined, root: string | undefined, doc: CanvasDocument) {
@@ -57,7 +59,8 @@ export function decodeDraft(key: DraftKey, payload: string): CanvasDraft | undef
   try {
     const draft: CanvasDraft = JSON.parse(payload);
     const valid = (doc: CanvasDocument) => validGraph(doc) && draftMatches(key, key[0], key[1], doc) && typeof doc.name === 'string';
-    if (valid(draft.canvas) && (!draft.base || (valid(draft.base) && draft.base.revision === draft.canvas.revision)) &&
+    if (valid(draft.canvas) && (draft.historyRestore === undefined || draft.historyRestore === true) &&
+        (!draft.base || (valid(draft.base) && draft.base.revision === draft.canvas.revision)) &&
         [draft.past, draft.future].every(items => Array.isArray(items) && items.length <= historyDepth && items.every(validGraph))) {
       return draft;
     }
