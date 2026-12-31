@@ -281,6 +281,16 @@ test('reconciled Undo intent survives unrelated remote edits but not genuine war
     { ...media, data: { ...media.data, staleSince: '2026-01-02T00:00:00.000Z' } }, source,
   ] };
   assert.equal(reconciledHistoryRestore(draft, newWarning, merged), false);
+  // An Undo that restores a connection absent from base and remote still
+  // checks its source: a remote edit behind the restored edge drops the
+  // intent, an unchanged source keeps it.
+  const restoredEdge = { ...draft, base: { ...base, edges: [] },
+    canvas: { ...base, nodes: [undone, source], edges: [edge] } };
+  const noEdgeRemote = { ...remote, edges: [] };
+  assert.equal(reconciledHistoryRestore(restoredEdge, noEdgeRemote, restoredEdge.canvas), true);
+  assert.equal(reconciledHistoryRestore(restoredEdge,
+    { ...noEdgeRemote, nodes: [media, { ...source, data: { ...source.data, prompt: 'changed' } }] },
+    restoredEdge.canvas), false);
   assert.equal(reconciledHistoryRestore({ ...draft, base: undefined }, remote, merged), false);
   assert.equal(reconciledHistoryRestore({ ...draft, historyRestore: undefined }, remote, merged), false);
 });

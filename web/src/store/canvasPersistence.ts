@@ -45,7 +45,9 @@ export function reconciledHistoryRestore(
   const clearing = merged.nodes.filter(node => remoteById.get(node.id)?.data.stale && !node.data.stale);
   if (!clearing.length) return false;
   const sourcesByTarget = new Map<string, Set<string>>();
-  for (const edge of [...base.edges, ...remote.edges]) {
+  // Draft/merged edges count too: an Undo can restore a connection that
+  // neither base nor remote has, and its source must still be checked.
+  for (const edge of [...base.edges, ...remote.edges, ...draft.canvas.edges, ...merged.edges]) {
     const sources = sourcesByTarget.get(edge.target) ?? new Set<string>();
     sources.add(edge.source);
     sourcesByTarget.set(edge.target, sources);

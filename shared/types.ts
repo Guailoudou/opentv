@@ -128,7 +128,7 @@ export interface NodeTake {
   modelId?: string;
   providerId?: string;
   voiceId?: string;
-  inputFingerprint?: string; /** Generation-relevant inputs only; renaming keeps it. */ generationFingerprint?: string;
+  inputFingerprint?: string; /** Generation inputs only; renaming keeps it. */ generationFingerprint?: string; batchCount?: number;
   /** Ordered media content hashes, independent of generated file names and take IDs. */
   outputDigest?: string;
   /** Submitted settings for this take, independent of the editable node. */

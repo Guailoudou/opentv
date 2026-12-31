@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { CanvasDocument, CanvasNodeData, ModelDescriptor } from '../shared/types.ts';
-import { captureRunInputs, fingerprint, takeFingerprints } from '../server/workflows/run-review.ts';
+import { captureRunInputs, fingerprint, generationFingerprint, reviewRun, takeFingerprints } from '../server/workflows/run-review.ts';
 import { ProjectStore } from '../server/projects/store.ts';
 import { WorkflowExecutor } from '../server/workflows/executor.ts';
 import { createWorkflowProviderAdapter } from '../server/providers/store.ts';
@@ -530,14 +530,50 @@ for (const kind of ['image', 'video'] as const) {
     assert.equal(f.keys().length, 1);
   });
 
-  for (const variant of ['rename', 'batch', 'reorder', 'frameReview'] as const) {
+  for (const variant of ['rename', 'batch', 'reorder', 'frameReview', 'legacyRename', 'legacyBatch', 'autoModel', 'autoModelLegacy'] as const) {
     test(kind + ' legacy warning-only Undo after a ' + variant + ' change spends no extra request', async t => {
       const f = await setup(t, kind, 1);
       const [projectId, canvasId, nodeId] = f.args;
       const read = () => f.store.getCanvas(projectId, canvasId);
+      if (variant.startsWith('autoModel')) {
+        // No model on the node: generation resolves and persists one.
+        const { nodes } = await read();
+        delete nodes[0].data.model;
+        delete nodes[0].data.providerId;
+        // A seed the take cannot vouch for forces the fingerprint proof.
+        nodes[0].data.seed = 7;
+        await f.store.updateCanvas(projectId, canvasId, { nodes });
+      }
       assert.equal((await f.submit()).status, 200);
       let original = await read();
       assert.equal(f.keys().length, 1);
+      if (variant.startsWith('autoModel')) {
+        const take = original.nodes[0].data.takeHistory!.at(-1)!;
+        assert.equal(original.nodes[0].data.model, take.modelId);
+      }
+      if (variant === 'autoModelLegacy') {
+        // A take recorded before the fix fingerprinted the inputs without
+        // the resolved model/provider that were persisted afterwards.
+        const nodes = structuredClone(original.nodes);
+        const node = structuredClone(nodes[0]);
+        delete node.data.model;
+        delete node.data.providerId;
+        const snapshot = await captureRunInputs(f.store, await f.store.getProject(projectId),
+          { ...original, nodes: [node] }, node, undefined);
+        const take = nodes[0].data.takeHistory!.at(-1)!;
+        Object.assign(take, await takeFingerprints(f.store, projectId, fingerprint(snapshot),
+          take.outputAssets!, undefined, generationFingerprint(snapshot)));
+        await f.store.updateCanvas(projectId, canvasId, { nodes });
+        original = await read();
+      }
+      if (variant.startsWith('legacy')) {
+        // A take recorded by the previous executor has no generation
+        // fingerprint; rename/batch must not make its Undo spend credits.
+        const nodes = structuredClone(original.nodes);
+        delete nodes[0].data.takeHistory!.at(-1)!.generationFingerprint;
+        await f.store.updateCanvas(projectId, canvasId, { nodes });
+        original = await read();
+      }
       if (variant === 'reorder') {
         // The same fields serialized in a different order are not an edit.
         const reordered = structuredClone(original.nodes);
@@ -546,8 +582,8 @@ for (const kind of ['image', 'video'] as const) {
         original = await read();
       }
       const { state, useAppStore, canvasSaves, key } = await legacyClient(t, f, original);
-      if (variant === 'rename') state.updateNode(nodeId, { label: 'Renamed' });
-      else if (variant === 'batch') state.updateNode(nodeId, { batchCount: 2 });
+      if (variant.endsWith('ename')) state.updateNode(nodeId, { label: 'Renamed' });
+      else if (variant.endsWith('atch')) state.updateNode(nodeId, { batchCount: 2 });
       else if (variant === 'frameReview') {
         state.updateNode(nodeId, { adaptFrameReview: { key: 'k', frameId: 'f', status: 'clear' } });
       }
@@ -562,8 +598,8 @@ for (const kind of ['image', 'video'] as const) {
       assert.ok(await canvasSaves.flushAll());
       const restored = await read();
       assert.equal(restored.nodes[0].data.stale, false);
-      if (variant === 'rename') assert.equal(restored.nodes[0].data.label, 'Renamed');
-      if (variant === 'batch') assert.equal(restored.nodes[0].data.batchCount, 2);
+      if (variant.endsWith('ename')) assert.equal(restored.nodes[0].data.label, 'Renamed');
+      if (variant.endsWith('atch')) assert.equal(restored.nodes[0].data.batchCount, 2);
       useAppStore.setState({ canvases: { [key]: restored } });
       await state.runStaleNodes();
       assert.deepEqual(
@@ -697,6 +733,37 @@ for (const kind of ['image', 'video'] as const) {
       assert.equal(saved.status, 200, await saved.text());
       assert.partialDeepStrictEqual((await read()).nodes[0].data, warning);
     }
+    // Reverting the spec edit makes the warning false again: a legacy Undo
+    // clearing it must not spend another request.
+    const reverted = structuredClone((await read()).nodes);
+    if (kind === 'image') reverted[0].data.resolution = '1K';
+    else Object.assign(reverted[0].data, { resolution: '720p', durationSec: 5 });
+    Object.assign(reverted[0].data, warning);
+    await f.store.updateCanvas(projectId, canvasId, { nodes: reverted });
+    const current = await read();
+    const undo = structuredClone(current.nodes);
+    Object.assign(undo[0].data, { stale: false, staleReason: undefined, staleSince: undefined });
+    const saved = await f.app.request(f.url.split('/nodes/')[0], { method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ expectedRevision: current.revision, nodes: undo, edges: current.edges }) });
+    assert.equal(saved.status, 200, await saved.text());
+    assert.equal((await read()).nodes[0].data.stale, false);
+    assert.equal(f.keys().length, 1);
+  });
+
+  test(kind + ' run review does not reuse a completed take after the batch count grows', async t => {
+    const f = await setup(t, kind, 1);
+    const [projectId, canvasId, nodeId] = f.args;
+    const read = () => f.store.getCanvas(projectId, canvasId);
+    assert.equal((await f.submit()).status, 200);
+    const models = await f.studio.providers.listModels({});
+    const review = async () => reviewRun(f.store, projectId, canvasId, { nodeIds: [nodeId] },
+      (await read()).revision!, models, () => true, f.studio.providers);
+    assert.equal((await review()).rows[0].state, 'reuse');
+    const { nodes } = await read();
+    nodes[0].data.batchCount = 2;
+    await f.store.updateCanvas(projectId, canvasId, { nodes });
+    assert.notEqual((await review()).rows[0].state, 'reuse');
     assert.equal(f.keys().length, 1);
   });
 }

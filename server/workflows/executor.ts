@@ -2980,7 +2980,7 @@ export class WorkflowExecutor {
         resolvedTakeDurationSec !== undefined
           ? { durationSec: resolvedTakeDurationSec }
           : {}),
-        prompt: combinedPrompt,
+        ...(requestedCount > 1 ? { batchCount: requestedCount } : {}), prompt: combinedPrompt,
         costUsd: videoOrder ? videoOrder.take.costUsd : savedBatchTake ? Math.max(0, costUsd - savedTakeCost) : costUsd,
         durationMs,
         ...(updatePatch.outputText !== undefined
@@ -2991,7 +2991,7 @@ export class WorkflowExecutor {
           : {}),
       };
       const appendTake = await prepareTakeHistory(this.store, project.id, take, videoOrder ? latestNode : currentNode,
-        pending ? pending.inputFingerprint : reviewInputs ? reviewFingerprint(reviewInputs, submittedVideoSpec) : undefined, options.canAccessProject, submittedGenerationFingerprint(reviewInputs, pending?.inputFingerprint, submittedVideoSpec));
+        pending ? pending.inputFingerprint : reviewInputs ? reviewFingerprint(reviewInputs, submittedVideoSpec) : undefined, options.canAccessProject, submittedGenerationFingerprint(reviewInputs, pending?.inputFingerprint, submittedVideoSpec, !pending && !latestNode.data.model && !options.overrides?.model && usedModel ? { model: usedModel, providerId: usedProviderId } : undefined));
       if (!pending && !latestNode.data.model && !options.overrides?.model && usedModel) {
         updatePatch.model = usedModel;
         if (usedProviderId) {

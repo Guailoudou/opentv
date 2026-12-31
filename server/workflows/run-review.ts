@@ -159,13 +159,18 @@ export function generationFingerprint(
 }
 
 /** Generation fingerprint for a take being recorded, or undefined when the
- * captured inputs no longer match the submitted batch they would describe. */
+ * captured inputs no longer match the submitted batch they would describe.
+ * Automatic selection persists the resolved model/provider on the node after
+ * capture, so the fingerprint describes that settled node; the submitted
+ * input fingerprint stays as sent. */
 export function submittedGenerationFingerprint(
   snapshot: Awaited<ReturnType<typeof captureRunInputs>> | undefined,
   pendingFingerprint: string | undefined, spec?: Partial<VideoSpec>,
+  resolved?: { model: string; providerId?: string },
 ) {
-  return snapshot && (!pendingFingerprint || fingerprint(snapshot) === pendingFingerprint)
-    ? generationFingerprint(snapshot, spec) : undefined;
+  if (!snapshot || (pendingFingerprint && fingerprint(snapshot) !== pendingFingerprint)) return undefined;
+  return generationFingerprint(resolved
+    ? { ...snapshot, inputs: { ...snapshot.inputs, ...resolved } } : snapshot, spec);
 }
 
 async function takeFileDigests(store: ProjectStore, projectId: string, assets: AssetRef[],
@@ -223,9 +228,11 @@ export async function prepareTakeHistory(store: ProjectStore, projectId: string,
 // a mismatch proves the saved inputs differ from the captured ones (e.g. a
 // seed cleared after generation), vetoing the take-field shortcut. Takes
 // recorded before generationFingerprint existed only carry the legacy
-// fingerprint, which also covers display metadata, so a rename of such a
-// take still mismatches and keeps the warning. Only warning-clearing saves
-// with unchanged inputs pay for hashing, and a failure to recompute leaves
+// fingerprint, which also covers display metadata, so a rename or batch
+// change makes it inconclusive: no verdict is recorded and the take-field
+// shortcut decides, preserving pre-upgrade legacy Undo behavior. Only
+// warning-clearing saves with unchanged inputs pay for hashing, and a
+// failure to recompute leaves
 // the take-field verdict in place.
 /** Resolved-model lookup for proveFalseWarnings, fetching the catalog at
  * most once. Only a video node with an unset mode ever calls it. */
@@ -238,6 +245,26 @@ export function modelResolver(providers: {
     models ??= providers.listModels({});
     return reviewModel(node, await models);
   };
+}
+
+// Automatic model selection captures the inputs before the resolved
+// model/provider are persisted on the node, so also try the snapshot
+// without them when they match the take, and with the take's values when
+// the node still leaves them unset. A different explicit model gets no
+// variant and still vetoes.
+function resolvedModelVariant(
+  snapshot: Awaited<ReturnType<typeof captureRunInputs>>,
+  data: CanvasNode['data'], take: NodeTake,
+) {
+  const alt = { ...snapshot, inputs: { ...snapshot.inputs } };
+  if (data.model && data.model === take.modelId) {
+    delete alt.inputs.model;
+    if (data.providerId === take.providerId) delete alt.inputs.providerId;
+  } else if (!data.model && take.modelId) {
+    alt.inputs.model = take.modelId;
+    alt.inputs.providerId = take.providerId;
+  } else return undefined;
+  return alt;
 }
 
 export async function proveFalseWarnings(
@@ -302,17 +329,22 @@ export async function proveFalseWarnings(
         ? { resolution: take.resolution } : {}),
     };
     const specs = [undefined, ...(Object.keys(recorded).length ? [recorded] : [])];
-    const variants = specs.flatMap((spec) => [
-      ...(take.inputFingerprint ? [[fingerprint(snapshot, spec), take.inputFingerprint] as const] : []),
+    const alt = resolvedModelVariant(snapshot, incoming.data, take);
+    const snapshots = alt ? [snapshot, alt] : [snapshot];
+    const variants = snapshots.flatMap((snap) => specs.flatMap((spec) => [
+      ...(take.inputFingerprint ? [[fingerprint(snap, spec), take.inputFingerprint] as const] : []),
       ...(take.generationFingerprint
-        ? [[generationFingerprint(snapshot, spec), take.generationFingerprint] as const] : []),
-    ]);
+        ? [[generationFingerprint(snap, spec), take.generationFingerprint] as const] : []),
+    ]));
     // Hash the output assets once for every spec and fingerprint variant.
     const files = await takeFileDigests(store, existing.projectId, take.outputAssets!, undefined)
       // fail-open: a missing output asset cannot prove the warning false
       .catch(() => undefined);
     if (!files) continue;
-    proven.set(incoming.id, variants.some(([inputs, stored]) => digest([inputs, files]) === stored));
+    const matched = variants.some(([inputs, stored]) => digest([inputs, files]) === stored);
+    // A legacy-only take cannot distinguish a rename/batch change from a
+    // genuine edit, so a mismatch records no verdict (see above).
+    if (matched || take.generationFingerprint) proven.set(incoming.id, matched);
   }
   return proven;
 }
@@ -342,7 +374,9 @@ export async function reviewRun(store: ProjectStore, projectId: string, canvasId
     if (node.data.referenceLinks?.length && referenceProtocol(reviewModel(node, models)?.compatible?.protocol)) continue;
     const canReuseUpscale = rows[i].state === 'confirm' && ('all' in scope || targets.size > 1);
     if ((rows[i].state !== 'run' && !canReuseUpscale) || node.data.stale || node.data.status !== 'completed' ||
-        (!take?.inputFingerprint && !take?.generationFingerprint) || !assets?.length ||
+        (!take?.inputFingerprint && !take?.generationFingerprint) ||
+        // Reuse produces nothing new, so it cannot satisfy a larger batch.
+        (node.data.batchCount ?? 1) > (take.batchCount ?? 1) || !assets?.length ||
         !['image', 'video'].includes(node.type) ||
         take.modelId !== node.data.model || (node.data.providerId && take.providerId !== node.data.providerId)) continue;
     try {
@@ -351,9 +385,19 @@ export async function reviewRun(store: ProjectStore, projectId: string, canvasId
       const input = fingerprint(snapshot);
       const fingerprints = await takeFingerprints(store, projectId, input, assets, canAccessProject,
         generationFingerprint(snapshot));
-      // A rename or batch-count change must not force regeneration either.
-      if (take.inputFingerprint !== fingerprints.inputFingerprint &&
-          take.generationFingerprint !== fingerprints.generationFingerprint) continue;
+      // A rename must not force regeneration, and neither may the resolved
+      // model/provider automatic selection persisted after capture: retry
+      // without them when they match the take (older takes only).
+      let reusable = take.inputFingerprint === fingerprints.inputFingerprint ||
+        take.generationFingerprint === fingerprints.generationFingerprint;
+      const alt = !reusable && node.data.model && resolvedModelVariant(snapshot, node.data, take);
+      if (alt) {
+        const altPrints = await takeFingerprints(store, projectId, fingerprint(alt), assets,
+          canAccessProject, generationFingerprint(alt));
+        reusable = take.inputFingerprint === altPrints.inputFingerprint ||
+          take.generationFingerprint === altPrints.generationFingerprint;
+      }
+      if (!reusable) continue;
       for (const ref of assets) {
         if (ref.kind !== 'image' && ref.kind !== 'video') throw new Error('Unexpected take output');
         const absPath = await resolveInputAsset(store, ref.sourceProjectId || projectId, ref.relativePath, canAccessProject);
